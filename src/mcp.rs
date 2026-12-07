@@ -174,7 +174,7 @@ impl Ctx {
                         .collect()
                 } else {
                     let (_, task_of) = crate::tasks::build(&sessions, &prs);
-                    let corpus = search::Corpus::new(&sessions, None, task_of);
+                    let corpus = search::Corpus::new(&sessions, None, task_of, &prs);
                     search::Ranker::default().rank(
                         &sessions,
                         &corpus,

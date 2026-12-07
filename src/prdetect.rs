@@ -13,6 +13,9 @@ use std::sync::LazyLock;
 static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)").unwrap()
 });
+static ANY_PULL_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-z]+://[^/\s]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)").unwrap()
+});
 static REPO_HASH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b").unwrap());
 static GH_PR: LazyLock<Regex> = LazyLock::new(|| {
@@ -81,6 +84,13 @@ fn pending(
 pub fn parse_ref(s: &str) -> Option<(Option<String>, u32)> {
     let s = s.trim();
     if let Some(c) = PR_URL.captures(s) {
+        return Some((
+            Some(format!("{}/{}", &c[1], &c[2]).to_lowercase()),
+            c[3].parse().ok()?,
+        ));
+    }
+    // GitHub Enterprise and other hosts: `https://git.acme.com/o/r/pull/12`.
+    if let Some(c) = ANY_PULL_URL.captures(s) {
         return Some((
             Some(format!("{}/{}", &c[1], &c[2]).to_lowercase()),
             c[3].parse().ok()?,

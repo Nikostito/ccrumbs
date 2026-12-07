@@ -4,6 +4,44 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Searching for a PR (`#12`, `acme/web#12` or a pasted PR link) missed
+  sessions that the PRs view shows for it: those that worked on the PR's
+  branch, or that the PR body links to. Enter on a PR in the PRs view had
+  the same gap. Search now uses the same links as the PRs view, and the
+  session card lists those PRs too.
+- Searching for a ticket missed sessions linked to it only through a PR (the
+  key in the PR's title or branch), and sessions that name a key in a prompt
+  when its prefix isn't trusted yet. Both are now found. Pasting a Jira or
+  Linear link (`…/browse/ABC-123`, `?selectedIssue=ABC-123`,
+  `linear.app/…/issue/ENG-42/…`) searches for that ticket.
+- PR links from GitHub Enterprise and other hosts are understood in search.
+- A session with many tickets showed them cut off with `…` on the card. The
+  card now lists them all.
+
+### Added
+- `^k` and `^b` list every ticket / PR of the selection when there's more
+  than one: pick with ↑↓ or 1-9, Enter opens it in the browser, `y` copies
+  its link.
+- The search box is a real text field: a cursor you can move with ← →, by
+  word with Option/Alt or Ctrl + ← → (and `Alt-b` / `Alt-f`), to the ends with
+  Cmd + ← →, Home / End or `^a` / `^e`; Shift selects, typing or pasting
+  replaces the selection; Option/Alt-Backspace and `^w` delete a word,
+  `Alt-d` the next one, Cmd-Backspace and `^u` delete to the start. The note
+  prompt and the viewer's `/` find work the same way.
+
+### Changed
+- Because macOS terminals send `^a` / `^e` for Cmd-← / Cmd-→ and `Alt-b` /
+  `Alt-f` for Option-← / Option-→, those keys now edit the search:
+  - the actions menu moved from `^a` to `^x` (`F2` still works),
+  - opening the editor moved from `^e` to `^l`,
+  - `Alt-b`, `Alt-f` and `Alt-d` no longer stand in for `^b`, `^f` and `^d`.
+- The card scrolls with Shift-↑ / Shift-↓ (← → still do while the search is
+  empty). Home / End move in the search; with an empty search, or with Ctrl,
+  they jump to the top / bottom of the list.
+
 ## [0.3.1] - 2026-11-20
 
 ### Fixed

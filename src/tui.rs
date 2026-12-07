@@ -11,9 +11,11 @@ use crate::tasks::{self, Task};
 use crate::text::{age, duration, home_short, local_time, truncate};
 use crate::theme as th;
 
+mod line;
 mod view;
 use crate::transcript::{self, Entry, Kind};
 use anyhow::Result;
+use line::{Edit, LineEdit};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -79,6 +81,21 @@ enum InputKind {
     },
 }
 
+/// One row of the `^k` / `^b` list.
+struct PickItem {
+    key: String,
+    detail: String,
+    url: Option<String>,
+}
+
+/// Every ticket (`^k`) or PR (`^b`) of the selection, to see them all and open one.
+struct Picker {
+    tickets: bool,
+    title: String,
+    items: Vec<PickItem>,
+    at: usize,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     View,
@@ -125,7 +142,7 @@ struct Viewer {
     outputs: bool,
     scroll: usize,
     height: usize,
-    input: Option<String>,
+    input: Option<LineEdit>,
     find: String,
     /// Row of the current search match.
     found: Option<usize>,
@@ -298,7 +315,7 @@ struct App {
     ctx: Option<Context>,
     here_first: bool,
     hide_quick: bool,
-    query: String,
+    query: LineEdit,
     tab: Tab,
     deep: bool,
     shown: Vec<usize>,
@@ -312,7 +329,9 @@ struct App {
     viewer: Option<Viewer>,
     menu: bool,
     /// Note being edited for the target session.
-    input: Option<(InputKind, String)>,
+    input: Option<(InputKind, LineEdit)>,
+    /// The `^k` / `^b` list of every ticket or PR of the selection.
+    pick: Option<Picker>,
     /// First visible row of each list (Sessions, Tasks, PRs).
     offsets: [usize; 3],
     /// The `?` overlay.
@@ -376,12 +395,12 @@ impl App {
             prs: vec![],
             pr_by_key: HashMap::new(),
             tasks: vec![],
-            corpus: Corpus::new(&[], None, vec![]),
+            corpus: Corpus::new(&[], None, vec![], &[]),
             ranker: Ranker::default(),
             here_first: ctx.is_some(),
             ctx,
             hide_quick: false,
-            query: initial.to_string(),
+            query: LineEdit::new(initial),
             tab: Tab::Sessions,
             deep: false,
             shown: vec![],
@@ -395,6 +414,7 @@ impl App {
             viewer: None,
             menu: false,
             input: None,
+            pick: None,
             offsets: [0; 3],
             help: false,
             editor_pick: None,
@@ -418,13 +438,13 @@ impl App {
             .collect();
         let (tasks, task_of) = tasks::build(&self.sessions, &self.prs);
         self.tasks = tasks;
-        self.corpus = Corpus::new(&self.sessions, self.ctx.as_ref(), task_of);
+        self.corpus = Corpus::new(&self.sessions, self.ctx.as_ref(), task_of, &self.prs);
         self.refilter(db);
         Ok(())
     }
 
     fn refilter(&mut self, db: &Db) {
-        let q = search::parse(&self.query);
+        let q = search::parse(self.query.as_str());
         self.shown = if self.deep && !q.text.is_empty() {
             let ids = db.fts(&q.text, 300).unwrap_or_default();
             let pos: HashMap<&str, usize> = self
@@ -435,7 +455,7 @@ impl App {
                 .collect();
             ids.iter()
                 .filter_map(|id| pos.get(id.as_str()).copied())
-                .filter(|&i| search::passes(&self.sessions[i], self.corpus.task_of[i], &q))
+                .filter(|&i| search::passes(&self.sessions[i], self.corpus.at(i), &q))
                 .collect()
         } else {
             let opts = Opts {
@@ -651,13 +671,13 @@ impl App {
     fn paste(&mut self, text: &str, db: &Db) {
         let t = crate::text::strip_controls(text).replace(['\r', '\n', '\t'], " ");
         if let Some((_, buf)) = self.input.as_mut() {
-            buf.push_str(&t);
+            buf.insert(&t);
         } else if let Some(v) = self.viewer.as_mut() {
             if let Some(buf) = v.input.as_mut() {
-                buf.push_str(&t);
+                buf.insert(&t);
             }
-        } else if !self.menu && !self.help && self.editor_pick.is_none() {
-            self.query.push_str(t.trim());
+        } else if !self.menu && !self.help && self.editor_pick.is_none() && self.pick.is_none() {
+            self.query.insert(t.trim());
             self.refilter(db);
         }
     }
@@ -665,13 +685,120 @@ impl App {
     /// The session an action applies to: the selected one, a task's newest session,
     /// or the session that created the selected PR.
     fn target(&self) -> Option<&SessionRow> {
+        self.target_idx().map(|i| &self.sessions[i])
+    }
+
+    fn target_idx(&self) -> Option<usize> {
         match self.tab {
-            Tab::Sessions => self.selected(),
-            Tab::Tasks => self.selected_task().map(|t| &self.sessions[t.sessions[0]]),
+            Tab::Sessions => self
+                .list
+                .selected()
+                .and_then(|i| self.shown.get(i))
+                .copied(),
+            Tab::Tasks => self.selected_task().map(|t| t.sessions[0]),
             Tab::Prs => self
                 .selected_pr()
-                .and_then(|p| p.links.iter().find_map(|l| l.session))
-                .map(|i| &self.sessions[i]),
+                .and_then(|p| p.links.iter().find_map(|l| l.session)),
+        }
+    }
+
+    /// PRs of session `i`: the ones in its transcript, then the ones the PRs view
+    /// links to it (it worked on the branch, or the PR body links it).
+    fn session_pr_indices(&self, i: usize) -> Vec<usize> {
+        let s = &self.sessions[i];
+        let mut out: Vec<usize> = Vec::new();
+        let own = s
+            .pr_summary()
+            .into_iter()
+            .map(|(l, _)| (l.repo.clone(), l.number));
+        let more = self
+            .corpus
+            .links
+            .get(i)
+            .into_iter()
+            .flat_map(|l| l.prs.iter())
+            .filter(|(_, _, r)| *r != Role::Mentioned)
+            .map(|(r, n, _)| (r.clone(), *n));
+        for key in own.chain(more) {
+            if let Some(&pi) = self.pr_by_key.get(&key)
+                && !out.contains(&pi)
+            {
+                out.push(pi);
+            }
+        }
+        out
+    }
+
+    /// Ticket keys of session `i`, including those named by the PRs it worked on.
+    fn session_tickets(&self, i: usize) -> Vec<String> {
+        let mut out = self.sessions[i].tickets.clone();
+        for t in self
+            .corpus
+            .links
+            .get(i)
+            .into_iter()
+            .flat_map(|l| &l.tickets)
+        {
+            if !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    /// Every PR of the selection, for `^b`.
+    fn target_prs(&self) -> Vec<usize> {
+        match self.tab {
+            Tab::Prs => self
+                .pr_list
+                .selected()
+                .and_then(|i| self.pr_shown.get(i))
+                .copied()
+                .into_iter()
+                .collect(),
+            Tab::Tasks => self
+                .selected_task()
+                .map(|t| t.prs.clone())
+                .unwrap_or_default(),
+            Tab::Sessions => self
+                .target_idx()
+                .map(|i| self.session_pr_indices(i))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Every ticket of the selection, for `^k`.
+    fn target_tickets(&self) -> Vec<String> {
+        match self.tab {
+            Tab::Tasks => self
+                .selected_task()
+                .map(|t| t.tickets.clone())
+                .unwrap_or_default(),
+            Tab::Prs => {
+                let mut out: Vec<String> = Vec::new();
+                if let Some(p) = self.selected_pr() {
+                    if let Some(t) = p.title() {
+                        out.extend(crate::tickets::from_text(t));
+                    }
+                    if let Some(h) = p.meta.as_ref().and_then(|m| m.head.as_deref()) {
+                        out.extend(crate::tickets::from_branch(h));
+                    }
+                }
+                for t in self
+                    .target_idx()
+                    .map(|i| self.session_tickets(i))
+                    .unwrap_or_default()
+                {
+                    if !out.contains(&t) {
+                        out.push(t);
+                    }
+                }
+                out
+            }
+            Tab::Sessions => self
+                .target_idx()
+                .map(|i| self.session_tickets(i))
+                .unwrap_or_default(),
         }
     }
 
@@ -694,16 +821,12 @@ impl App {
                     None => (!l.repo.is_empty())
                         .then(|| format!("https://github.com/{}/pull/{}", l.repo, l.number)),
                 }
+                .or_else(|| {
+                    self.target_prs()
+                        .first()
+                        .and_then(|&pi| pr_url(&self.prs[pi]))
+                })
             }
-        }
-    }
-
-    fn target_ticket(&self) -> Option<String> {
-        match self.tab {
-            Tab::Tasks => self
-                .selected_task()
-                .and_then(|t| t.tickets.first().cloned()),
-            _ => self.target().and_then(|s| s.tickets.first().cloned()),
         }
     }
 
@@ -759,6 +882,165 @@ impl App {
     }
 }
 
+/// Open a ticket in the browser, asking for the tracker's address the first time.
+fn open_ticket(app: &mut App, key: &str) {
+    match crate::config::ticket_url(key) {
+        Some(u) => open(app, Some(u), "ticket"),
+        None => {
+            let prefix = crate::tickets::prefix(key).to_string();
+            app.input = Some((
+                InputKind::TicketLink {
+                    prefix,
+                    key: key.to_string(),
+                },
+                LineEdit::default(),
+            ));
+        }
+    }
+}
+
+fn pick_title(app: &App, what: &str, n: usize) -> String {
+    let of = match app.tab {
+        Tab::Tasks => app.selected_task().map(|t| t.title.clone()),
+        _ => app.target().map(|s| s.title()),
+    };
+    match of {
+        Some(t) => format!("{n} {what} · {}", truncate(&t, 40)),
+        None => format!("{n} {what}"),
+    }
+}
+
+fn open_ticket_picker(app: &mut App, keys: &[String]) {
+    let items = keys
+        .iter()
+        .map(|k| {
+            let url = crate::config::ticket_url(k);
+            PickItem {
+                key: k.clone(),
+                detail: url
+                    .clone()
+                    .unwrap_or_else(|| "no link set yet: Enter asks for it".into()),
+                url,
+            }
+        })
+        .collect();
+    app.pick = Some(Picker {
+        tickets: true,
+        title: pick_title(app, "tickets", keys.len()),
+        items,
+        at: 0,
+    });
+}
+
+fn open_pr_picker(app: &mut App, prs: &[usize]) {
+    let me = app.target_idx();
+    let items = prs
+        .iter()
+        .map(|&pi| {
+            let p = &app.prs[pi];
+            // What the selected session did with it, then GitHub's title and state.
+            let mut roles: Vec<&str> = Vec::new();
+            for l in p
+                .links
+                .iter()
+                .filter(|l| l.session.is_some() && l.session == me)
+            {
+                if l.role != Role::Mentioned && !roles.contains(&l.role.as_str()) {
+                    roles.push(l.role.as_str());
+                }
+            }
+            let mut detail = roles.join(", ");
+            if let Some(t) = p.title() {
+                detail = if detail.is_empty() {
+                    t.to_string()
+                } else {
+                    format!("{detail} · {t}")
+                };
+            }
+            if let Some(st) = p.state() {
+                detail = if detail.is_empty() {
+                    st.to_string()
+                } else {
+                    format!("{detail} · {st}")
+                };
+            }
+            PickItem {
+                key: p.key(),
+                detail,
+                url: pr_url(p),
+            }
+        })
+        .collect();
+    app.pick = Some(Picker {
+        tickets: false,
+        title: pick_title(app, "PRs", prs.len()),
+        items,
+        at: 0,
+    });
+}
+
+fn pick_key(app: &mut App, k: KeyEvent) -> Step {
+    let Some(p) = app.pick.as_mut() else {
+        return Step::Stay;
+    };
+    let n = p.items.len();
+    let chosen = match k.code {
+        KeyCode::Up | KeyCode::Char('k') if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+            p.at = p.at.saturating_sub(1);
+            None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            p.at = (p.at + 1).min(n.saturating_sub(1));
+            None
+        }
+        KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+            p.at = p.at.saturating_sub(1);
+            None
+        }
+        KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+            p.at = (p.at + 1).min(n.saturating_sub(1));
+            None
+        }
+        KeyCode::Home => {
+            p.at = 0;
+            None
+        }
+        KeyCode::End => {
+            p.at = n.saturating_sub(1);
+            None
+        }
+        KeyCode::Enter | KeyCode::Char('o') => Some(p.at),
+        KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+            let i = c as usize - '1' as usize;
+            (i < n).then_some(i)
+        }
+        KeyCode::Char('y') | KeyCode::Char('c') => {
+            let item = &p.items[p.at];
+            let text = item.url.clone().unwrap_or_else(|| item.key.clone());
+            launch::copy(&text);
+            app.status = format!("Copied: {text}");
+            app.pick = None;
+            return Step::Stay;
+        }
+        _ => {
+            app.pick = None;
+            return Step::Stay;
+        }
+    };
+    if let Some(i) = chosen {
+        let Some(p) = app.pick.take() else {
+            return Step::Stay;
+        };
+        let item = &p.items[i];
+        if p.tickets {
+            open_ticket(app, &item.key);
+        } else {
+            open(app, item.url.clone(), "PR");
+        }
+    }
+    Step::Stay
+}
+
 fn open(app: &mut App, url: Option<String>, what: &str) {
     app.status = match url {
         Some(u) => match launch::open_url(&u) {
@@ -789,19 +1071,22 @@ fn act(
 fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step> {
     match a {
         Action::OpenPr => {
-            let url = app.target_pr_url();
-            open(app, url, "PR");
+            let prs = app.target_prs();
+            if prs.len() > 1 {
+                open_pr_picker(app, &prs);
+            } else {
+                let url = app.target_pr_url();
+                open(app, url, "PR");
+            }
         }
-        Action::OpenTicket => match app.target_ticket() {
-            None => app.status = "No ticket key (like ABC-123) found for this selection".into(),
-            Some(key) => match crate::config::ticket_url(&key) {
-                Some(u) => open(app, Some(u), "ticket"),
-                None => {
-                    let prefix = crate::tickets::prefix(&key).to_string();
-                    app.input = Some((InputKind::TicketLink { prefix, key }, String::new()));
-                }
-            },
-        },
+        Action::OpenTicket => {
+            let keys = app.target_tickets();
+            match keys.as_slice() {
+                [] => app.status = "No ticket key (like ABC-123) found for this selection".into(),
+                [key] => open_ticket(app, key),
+                _ => open_ticket_picker(app, &keys),
+            }
+        }
         Action::OpenCloud => {
             let url = app.target().and_then(|s| {
                 s.cloud_id
@@ -865,7 +1150,7 @@ fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step
             if let Some(s) = app.target() {
                 app.input = Some((
                     InputKind::Note { id: s.id.clone() },
-                    s.note.clone().unwrap_or_default(),
+                    LineEdit::new(s.note.as_deref().unwrap_or_default()),
                 ));
             }
         }
@@ -934,7 +1219,7 @@ fn open_in_editor(app: &mut App, editor: &str) -> Step {
                 .spawn()
             {
                 Ok(_) => format!(
-                    "Opened {} with {editor}  (^a i to choose another editor)",
+                    "Opened {} with {editor}  (^x i to choose another editor)",
                     home_short(&dir)
                 ),
                 Err(e) => format!("Could not start {editor}: {e}"),
@@ -976,7 +1261,7 @@ fn editor_pick_key(app: &mut App, k: KeyEvent) -> Result<Step> {
         let step = open_in_editor(app, &ed.command);
         if matches!(step, Step::Stay) && !app.status.starts_with("Could not") {
             app.status = format!(
-                "{} is now your editor (^a i to change).  {}",
+                "{} is now your editor (^x i to change).  {}",
                 ed.label, app.status
             );
         }
@@ -991,20 +1276,19 @@ fn viewer_key(app: &mut App, k: KeyEvent) -> Step {
     };
     if let Some(input) = v.input.as_mut() {
         match k.code {
+            KeyCode::Esc if input.has_selection() => input.deselect(),
             KeyCode::Esc => v.input = None,
             KeyCode::Enter => {
-                v.find = std::mem::take(input);
+                v.find = input.as_str().to_string();
                 v.input = None;
                 v.found = None;
                 if !v.find_next(true) {
                     app.status = format!("\"{}\" not found", v.find);
                 }
             }
-            KeyCode::Backspace => {
-                input.pop();
+            _ => {
+                input.key(&k);
             }
-            KeyCode::Char(c) => input.push(c),
-            _ => {}
         }
         return Step::Stay;
     }
@@ -1029,7 +1313,7 @@ fn viewer_key(app: &mut App, k: KeyEvent) -> Step {
         }
         KeyCode::Home | KeyCode::Char('g') => v.scroll = 0,
         KeyCode::End | KeyCode::Char('G') => v.scroll = last.saturating_sub(page),
-        KeyCode::Char('/') => v.input = Some(String::new()),
+        KeyCode::Char('/') => v.input = Some(LineEdit::default()),
         KeyCode::Char('n') => {
             if !v.find_next(true) && !v.find.is_empty() {
                 app.status = format!("\"{}\" not found", v.find);
@@ -1052,9 +1336,10 @@ fn input_key(app: &mut App, k: KeyEvent, db: &mut Db) -> Result<Step> {
         return Ok(Step::Stay);
     };
     match k.code {
+        KeyCode::Esc if text.has_selection() => text.deselect(),
         KeyCode::Esc => app.input = None,
         KeyCode::Enter => {
-            let (kind, text) = (kind.clone(), text.trim().to_string());
+            let (kind, text) = (kind.clone(), text.as_str().trim().to_string());
             app.input = None;
             match kind {
                 InputKind::Note { id } => {
@@ -1088,12 +1373,9 @@ fn input_key(app: &mut App, k: KeyEvent, db: &mut Db) -> Result<Step> {
                 }
             }
         }
-        KeyCode::Backspace => {
-            text.pop();
+        _ => {
+            text.key(&k);
         }
-        KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
-        KeyCode::Char(c) => text.push(c),
-        _ => {}
     }
     Ok(Step::Stay)
 }
@@ -1143,12 +1425,20 @@ fn on_key(
     cfg: &Config,
     confirm: Option<(String, Action)>,
 ) -> Result<Step> {
+    let m = k.modifiers;
+    let shift = m.contains(KeyModifiers::SHIFT);
     // Alt+key works like Ctrl+key, for when tmux, zellij or an editor's terminal
-    // takes the Ctrl shortcut (^b is tmux's prefix, for example).
-    let ctrl = k
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    if app.viewer.is_none() && app.input.is_none() && app.editor_pick.is_none() {
+    // takes the Ctrl shortcut. Except Alt-b / Alt-f / Alt-d: those are what macOS
+    // terminals send for Option+← / Option+→ / Option+Delete, so they edit words.
+    let alt_word = m.contains(KeyModifiers::ALT)
+        && !m.contains(KeyModifiers::CONTROL)
+        && matches!(k.code, KeyCode::Char('b' | 'f' | 'd' | 'B' | 'F' | 'D'));
+    let ctrl = m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !alt_word;
+    if app.viewer.is_none()
+        && app.input.is_none()
+        && app.editor_pick.is_none()
+        && app.pick.is_none()
+    {
         match k.code {
             KeyCode::F(1) => {
                 app.help = !app.help;
@@ -1175,6 +1465,9 @@ fn on_key(
     if app.editor_pick.is_some() {
         return editor_pick_key(app, k);
     }
+    if app.pick.is_some() {
+        return Ok(pick_key(app, k));
+    }
     if app.menu {
         app.menu = false;
         if let KeyCode::Char(c) = k.code
@@ -1185,14 +1478,14 @@ fn on_key(
         return Ok(Step::Stay);
     }
     let action = match (k.code, ctrl) {
-        (KeyCode::Char('a'), true) => {
+        (KeyCode::Char('x'), true) => {
             app.menu = true;
             return Ok(Step::Stay);
         }
         (KeyCode::Char('b'), true) => Some(Action::OpenPr),
         (KeyCode::Char('k'), true) => Some(Action::OpenTicket),
         (KeyCode::Char('v'), true) => Some(Action::View),
-        (KeyCode::Char('e'), true) => Some(Action::Editor),
+        (KeyCode::Char('l'), true) => Some(Action::Editor),
         (KeyCode::Char('s'), true) => Some(Action::Pin),
         (KeyCode::Char('d'), true) => Some(Action::Describe),
         (KeyCode::Char('o'), true) => Some(Action::NewTab),
@@ -1202,14 +1495,18 @@ fn on_key(
     if let Some(a) = action {
         return act(app, a, db, cfg, &confirm);
     }
+    let query_empty = app.query.is_empty();
     match (k.code, ctrl) {
         (KeyCode::Char('c'), true) => return Ok(Step::Exit(Outcome::Quit)),
         (KeyCode::Esc, _) => {
-            if app.query.is_empty() {
+            if app.query.has_selection() {
+                app.query.deselect();
+            } else if query_empty {
                 return Ok(Step::Exit(Outcome::Quit));
+            } else {
+                app.query.clear();
+                app.refilter(db);
             }
-            app.query.clear();
-            app.refilter(db);
         }
         (KeyCode::Enter, _) => match app.tab {
             Tab::Sessions => {
@@ -1226,7 +1523,7 @@ fn on_key(
             Tab::Tasks => {
                 if let Some(t) = app.selected_task() {
                     let (id, title) = (t.id, t.title.clone());
-                    app.query = format!("task:{id}");
+                    app.query.set(&format!("task:{id}"));
                     app.tab = Tab::Sessions;
                     app.refilter(db);
                     app.status = format!(
@@ -1237,14 +1534,15 @@ fn on_key(
             }
             Tab::Prs => {
                 if let Some(p) = app.selected_pr() {
-                    app.query = if p.repo.is_empty() {
+                    let q = if p.repo.is_empty() {
                         format!("#{}", p.number)
                     } else {
                         p.key()
                     };
+                    app.query.set(&q);
                     app.tab = Tab::Sessions;
                     app.refilter(db);
-                    app.status = format!("Sessions linked to {} — Enter to resume", app.query);
+                    app.status = format!("Sessions linked to {q} — Enter to resume");
                 }
             }
         },
@@ -1288,24 +1586,6 @@ fn on_key(
             };
             app.refilter(db);
         }
-        (KeyCode::Up, _) | (KeyCode::Char('p'), true) => app.move_by(-1),
-        (KeyCode::Down, _) | (KeyCode::Char('n'), true) => app.move_by(1),
-        (KeyCode::PageUp, _) => app.move_by(-10),
-        (KeyCode::PageDown, _) => app.move_by(10),
-        (KeyCode::Home, _) => app.move_by(-100_000),
-        (KeyCode::End, _) => app.move_by(100_000),
-        (KeyCode::Right, _) => app.preview_scroll = app.preview_scroll.saturating_add(3),
-        (KeyCode::Left, _) => app.preview_scroll = app.preview_scroll.saturating_sub(3),
-        (KeyCode::Char('u'), true) => {
-            app.query.clear();
-            app.refilter(db);
-        }
-        (KeyCode::Char('w'), true) => {
-            let t = app.query.trim_end().len();
-            app.query
-                .truncate(app.query[..t].rfind(' ').map(|i| i + 1).unwrap_or(0));
-            app.refilter(db);
-        }
         (KeyCode::Char('f'), true) => {
             app.deep = !app.deep;
             app.status = if app.deep {
@@ -1323,16 +1603,32 @@ fn on_key(
                 rep.updated, rep.scanned, rep.millis
             );
         }
-        (KeyCode::Backspace, _) => {
-            app.query.pop();
-            app.refilter(db);
+        // Shift+↑↓ scroll the card; ←→ do too while there's no text to move in.
+        (KeyCode::Up, _) if shift => app.preview_scroll = app.preview_scroll.saturating_sub(3),
+        (KeyCode::Down, _) if shift => app.preview_scroll = app.preview_scroll.saturating_add(3),
+        (KeyCode::Right, false) if query_empty && !shift => {
+            app.preview_scroll = app.preview_scroll.saturating_add(3)
         }
-        (KeyCode::Char('?'), false) if app.query.is_empty() => app.help = true,
-        (KeyCode::Char(c), false) => {
-            app.query.push(c);
-            app.refilter(db);
+        (KeyCode::Left, false) if query_empty && !shift => {
+            app.preview_scroll = app.preview_scroll.saturating_sub(3)
         }
-        _ => {}
+        (KeyCode::Up, _) | (KeyCode::Char('p'), true) => app.move_by(-1),
+        (KeyCode::Down, _) | (KeyCode::Char('n'), true) => app.move_by(1),
+        (KeyCode::PageUp, _) => app.move_by(-10),
+        (KeyCode::PageDown, _) => app.move_by(10),
+        // Home / End go to the ends of the search text, or of the list when it's empty.
+        (KeyCode::Home, _) if query_empty || m.contains(KeyModifiers::CONTROL) => {
+            app.move_by(-100_000)
+        }
+        (KeyCode::End, _) if query_empty || m.contains(KeyModifiers::CONTROL) => {
+            app.move_by(100_000)
+        }
+        (KeyCode::Char('?'), false) if query_empty => app.help = true,
+        _ => {
+            if app.query.key(&k) == Edit::Changed {
+                app.refilter(db);
+            }
+        }
     }
     Ok(Step::Stay)
 }
@@ -1413,6 +1709,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     if app.editor_pick.is_some() {
         draw_editor_pick(f, app, main);
     }
+    if app.pick.is_some() {
+        draw_pick(f, app, main);
+    }
     if app.help {
         view::help(f, main);
     }
@@ -1450,6 +1749,87 @@ fn draw_menu(f: &mut Frame, app: &App, area: Rect) {
             Line::from(Span::styled("any other key closes", dim())),
         ],
         50,
+    );
+}
+
+/// The `^k` / `^b` list: every ticket or PR of the selection, one per line.
+fn draw_pick(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.pick else { return };
+    let w = 96.min(area.width);
+    let inner_w = w.saturating_sub(2) as usize;
+    let key_w = p
+        .items
+        .iter()
+        .map(|i| crate::text::width(&i.key))
+        .max()
+        .unwrap_or(0)
+        .min(inner_w / 2);
+    // Room for the items: the screen minus border, title gap and the hint line.
+    let max_rows = (area.height as usize).saturating_sub(5).max(1);
+    let first = p.at.saturating_sub(max_rows.saturating_sub(1));
+    let mut lines = vec![];
+    for (i, item) in p.items.iter().enumerate().skip(first).take(max_rows) {
+        let sel = i == p.at;
+        let st = if sel {
+            Style::new().bg(th::sel()).fg(th::bright())
+        } else {
+            Style::new()
+        };
+        let num = if i < 9 {
+            format!(" {} ", i + 1)
+        } else {
+            "   ".into()
+        };
+        let key_color = if p.tickets { th::teal() } else { th::bright() };
+        let key = truncate(&item.key, key_w);
+        let pad = key_w.saturating_sub(crate::text::width(&key));
+        let detail_w = inner_w.saturating_sub(key_w + 7);
+        let detail = truncate(&item.detail, detail_w.max(4));
+        let fill = detail_w.saturating_sub(crate::text::width(&detail));
+        lines.push(Line::from(vec![
+            Span::styled(num, Style::new().fg(th::accent())),
+            Span::styled(
+                format!(" {key}{} ", " ".repeat(pad)),
+                st.fg(key_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {detail}{}", " ".repeat(fill)),
+                if sel { st.fg(th::fg()) } else { dim() },
+            ),
+        ]));
+    }
+    let more = p.items.len().saturating_sub(first + lines.len());
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{}↑↓ / 1-9 choose · enter open · y copy link · esc close",
+            if more > 0 || first > 0 {
+                format!("{} of {} · ", p.at + 1, p.items.len())
+            } else {
+                String::new()
+            }
+        ),
+        dim(),
+    )));
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let r = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(format!(
+                    " {} ",
+                    truncate(&p.title, inner_w.saturating_sub(2))
+                ))
+                .border_style(Style::new().fg(th::accent()))
+                .style(Style::new().bg(th::panel())),
+        ),
+        r,
     );
 }
 
@@ -1560,11 +1940,13 @@ fn draw_viewer(f: &mut Frame, app: &mut App, main: Rect, bottom: Rect) {
         main,
     );
     let help = if let Some(input) = &v.input {
-        Line::from(vec![
-            Span::styled("/", Style::new().fg(th::amber())),
-            Span::raw(input.clone()),
-            Span::styled("█", Style::new().fg(th::amber())),
-        ])
+        let mut v = vec![Span::styled("/", Style::new().fg(th::amber()))];
+        v.extend(view::field_spans(
+            input,
+            (bottom.width as usize).saturating_sub(2),
+            th::amber(),
+        ));
+        Line::from(v)
     } else if !app.status.is_empty() {
         Line::from(Span::styled(
             app.status.clone(),
