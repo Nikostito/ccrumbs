@@ -7,13 +7,14 @@
 //! - `@today`, `@yesterday`, `@week`, `@month`, `@3d`, `@2w`, `@12h`: last activity
 //! - `has:pr`: sessions that created/reviewed/... a PR
 //! - `task:N`: sessions of task N (what the Tasks tab uses)
-//! - `t:ABC-123` / a bare `ABC-123`: sessions linked to that ticket
+//! - `t:ABC-123` / a bare `ABC-123` / a Jira or Linear URL: sessions linked to that ticket
 //! - `is:pinned`, `is:hidden` (hidden sessions are left out otherwise), `has:note`
 //! - `is:open`: open right now in a running `claude`; `is:needs`: its PR needs you
 //! - `on:tuesday`, `on:yesterday`, `on:2026-11-17`: active that day
 
 use crate::context::Context;
-use crate::model::SessionRow;
+use crate::model::{Role, SessionRow};
+use crate::prview::PrEntry;
 use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -129,6 +130,9 @@ pub fn parse(q: &str) -> Query {
         } else if crate::tickets::from_text(w).first().is_some_and(|k| k == w) {
             // An exact `ABC-123` typed on its own.
             out.tickets.push(w.to_string());
+        } else if let Some(k) = crate::tickets::from_url(w) {
+            // A pasted Jira / Linear link.
+            out.tickets.push(k);
         } else if lw == "has:pr" || lw == "has:prs" {
             out.has_pr = true;
         } else if let Some((since, until)) = lw.strip_prefix('@').and_then(parse_age) {
@@ -203,6 +207,59 @@ pub struct Corpus {
     /// Closeness to the current context (see `context::TIER_*`).
     pub tier: Vec<u8>,
     pub task_of: Vec<Option<usize>>,
+    /// What the PRs view knows about each session beyond its own transcript.
+    pub links: Vec<Links>,
+}
+
+/// A session's links found through PR metadata: PRs whose branch it worked on or
+/// whose body links it, and tickets named in those PRs' titles and branches.
+#[derive(Debug, Default, Clone)]
+pub struct Links {
+    /// (repo, number, role)
+    pub prs: Vec<(String, u32, Role)>,
+    pub tickets: Vec<String>,
+}
+
+/// Per-session links from the PR entries (the same ones the PRs view shows).
+pub fn links(sessions: &[SessionRow], prs: &[PrEntry]) -> Vec<Links> {
+    let mut out = vec![Links::default(); sessions.len()];
+    for e in prs {
+        let mut keys = Vec::new();
+        if let Some(m) = &e.meta {
+            if let Some(t) = &m.title {
+                keys.extend(crate::tickets::from_text(t));
+            }
+            if let Some(h) = &m.head {
+                keys.extend(crate::tickets::from_branch(h));
+            }
+        }
+        for l in &e.links {
+            let Some(i) = l.session.filter(|&i| i < sessions.len()) else {
+                continue;
+            };
+            let o = &mut out[i];
+            if !sessions[i]
+                .prs
+                .iter()
+                .any(|p| p.number == e.number && p.repo == e.repo && p.role == l.role)
+                && !o
+                    .prs
+                    .iter()
+                    .any(|(r, n, ro)| *n == e.number && *r == e.repo && *ro == l.role)
+            {
+                o.prs.push((e.repo.clone(), e.number, l.role));
+            }
+            // Tickets of a PR only rub off on sessions that did real work on it.
+            if l.role != Role::Mentioned {
+                for k in &keys {
+                    if !o.tickets.contains(k) && !sessions[i].tickets.contains(k) {
+                        o.tickets.push(k.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Corpus {
@@ -210,8 +267,26 @@ impl Corpus {
         sessions: &[SessionRow],
         ctx: Option<&Context>,
         task_of: Vec<Option<usize>>,
+        prs: &[PrEntry],
     ) -> Corpus {
-        let hay: Vec<String> = sessions.iter().map(haystack).collect();
+        let links = links(sessions, prs);
+        let hay: Vec<String> = sessions
+            .iter()
+            .zip(&links)
+            .map(|(s, l)| {
+                let mut h = haystack(s);
+                for (_, n, role) in &l.prs {
+                    if role.is_significant() {
+                        h.push_str(&format!(" #{n}"));
+                    }
+                }
+                for t in &l.tickets {
+                    h.push(' ');
+                    h.push_str(t);
+                }
+                h
+            })
+            .collect();
         Corpus {
             hay_lower: hay.iter().map(|h| h.to_lowercase()).collect(),
             hay,
@@ -221,8 +296,27 @@ impl Corpus {
                 .map(|s| ctx.map(|c| c.tier(s)).unwrap_or(0))
                 .collect(),
             task_of,
+            links,
         }
     }
+
+    /// The corpus entry of session `i`, for `passes`.
+    pub fn at(&self, i: usize) -> Ctx<'_> {
+        Ctx {
+            task: self.task_of.get(i).copied().flatten(),
+            links: self.links.get(i),
+            body: self.bodies.get(i).map(String::as_str),
+        }
+    }
+}
+
+/// What `passes` knows about a session besides the session itself.
+#[derive(Default, Clone, Copy)]
+pub struct Ctx<'a> {
+    pub task: Option<usize>,
+    pub links: Option<&'a Links>,
+    /// Lowercased `body()`, to find a ticket key mentioned in a prompt or note.
+    pub body: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -251,9 +345,29 @@ fn contains_any(hay: Option<&str>, needles: &[String]) -> bool {
     needles.iter().all(|n| h.contains(n.as_str()))
 }
 
+/// Is the session linked to ticket `t`: in its own tickets, in the title or branch
+/// of a PR it worked on, or (for a key that isn't trusted yet) named in its prompts?
+fn has_ticket(s: &SessionRow, c: &Ctx, t: &str) -> bool {
+    s.tickets.iter().any(|k| k.eq_ignore_ascii_case(t))
+        || c.links
+            .is_some_and(|l| l.tickets.iter().any(|k| k.eq_ignore_ascii_case(t)))
+        || c.body.is_some_and(|b| contains_key(b, &t.to_lowercase()))
+}
+
+/// `key` in `text` as a whole token: `abc-12` doesn't match `abc-123`.
+fn contains_key(text: &str, key: &str) -> bool {
+    let ok = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphanumeric());
+    text.match_indices(key).any(|(at, _)| {
+        ok(text[..at].chars().next_back()) && ok(text[at + key.len()..].chars().next())
+    })
+}
+
 /// Does a session pass every non-text filter in the query?
-pub fn passes(s: &SessionRow, task: Option<usize>, q: &Query) -> bool {
-    if !q.prs.iter().all(|(r, n)| linked(s, r.as_deref(), *n)) {
+pub fn passes(s: &SessionRow, c: Ctx, q: &Query) -> bool {
+    let task = c.task;
+    if !q.prs.iter().all(|(r, n)| {
+        linked(s, r.as_deref(), *n) || c.links.is_some_and(|l| linked_extra(l, r.as_deref(), *n))
+    }) {
         return false;
     }
     if !q.project.is_empty() && !contains_any(Some(&s.resume_dir()), &q.project) {
@@ -292,11 +406,7 @@ pub fn passes(s: &SessionRow, task: Option<usize>, q: &Query) -> bool {
     {
         return false;
     }
-    if !q
-        .tickets
-        .iter()
-        .all(|t| s.tickets.iter().any(|k| k.eq_ignore_ascii_case(t)))
-    {
+    if !q.tickets.iter().all(|t| has_ticket(s, &c, t)) {
         return false;
     }
     if q.ctx_min.is_some() || q.ctx_max.is_some() {
@@ -342,11 +452,11 @@ impl Ranker {
         let min_fuzzy = 22 * q.text.chars().filter(|c| !c.is_whitespace()).count() as u32;
         let mut scored: Vec<(u32, usize)> = Vec::new();
         for (i, s) in sessions.iter().enumerate() {
-            if !passes(s, c.task_of[i], q) {
+            if !passes(s, c.at(i), q) {
                 continue;
             }
-            // Quick one-offs are hidden unless the query asks for them by PR.
-            if o.hide_quick && q.prs.is_empty() && is_quick(s) {
+            // Quick one-offs are hidden unless the query asks for them by PR or ticket.
+            if o.hide_quick && q.prs.is_empty() && q.tickets.is_empty() && is_quick(s) {
                 continue;
             }
             let here = if o.here_first { c.tier[i] as u32 } else { 0 };
@@ -370,7 +480,7 @@ impl Ranker {
                 let role = q
                     .prs
                     .iter()
-                    .filter_map(|(r, n)| best_role(s, r.as_deref(), *n))
+                    .filter_map(|(r, n)| best_role(s, c.links.get(i), r.as_deref(), *n))
                     .min()
                     .map(|r| 10 - r as u32)
                     .unwrap_or(0);
@@ -400,12 +510,24 @@ impl Ranker {
     }
 }
 
-fn best_role(s: &SessionRow, repo: Option<&str>, n: u32) -> Option<crate::model::Role> {
-    s.prs
+fn best_role(s: &SessionRow, extra: Option<&Links>, repo: Option<&str>, n: u32) -> Option<Role> {
+    let own = s
+        .prs
         .iter()
         .filter(|l| l.number == n && repo_matches(&l.repo, repo))
-        .map(|l| l.role)
-        .min()
+        .map(|l| l.role);
+    let more = extra
+        .into_iter()
+        .flat_map(|l| l.prs.iter())
+        .filter(|(r, num, _)| *num == n && repo_matches(r, repo))
+        .map(|(_, _, role)| *role);
+    own.chain(more).min()
+}
+
+fn linked_extra(l: &Links, repo: Option<&str>, n: u32) -> bool {
+    l.prs
+        .iter()
+        .any(|(r, num, _)| *num == n && repo_matches(r, repo))
 }
 
 fn repo_matches(link_repo: &str, want: Option<&str>) -> bool {
@@ -488,7 +610,7 @@ mod tests {
         );
         s.first_prompt = Some("tweak".into());
         let sessions = vec![s];
-        let corpus = Corpus::new(&sessions, None, vec![None]);
+        let corpus = Corpus::new(&sessions, None, vec![None], &[]);
         for q in ["limit", "service", "servic", "ratelimit"] {
             assert_eq!(
                 Ranker::default()
@@ -525,7 +647,7 @@ mod tests {
             repo: None,
             branch: Some("feat/rl".into()),
         };
-        let corpus = Corpus::new(&sessions, Some(&ctx), vec![None; 3]);
+        let corpus = Corpus::new(&sessions, Some(&ctx), vec![None; 3], &[]);
         let mut r = Ranker::default();
         let all = |q: &str, o: Opts| -> Vec<String> {
             let mut r2 = Ranker::default();
@@ -565,5 +687,50 @@ mod tests {
         assert!(all("zqxj", Opts::default()).is_empty());
         assert!(parse("@99999999d").since.is_none());
         assert!(parse("@9999999999999w").since.is_none());
+    }
+
+    /// The PRs view links a session to a PR through the PR's branch or body; a
+    /// search for that PR (number, `repo#n` or pasted URL) must find it too.
+    #[test]
+    fn finds_sessions_the_prs_view_links() {
+        let mut a = sess("aaaa1111", "/code/web", "feat/abc-9-login", &[], 3, 2);
+        a.repo = Some("acme/web".into());
+        a.first_prompt = Some("tidy the login form".into());
+        let mut b = sess("bbbb2222", "/code/web", "main", &[], 3, 1);
+        b.first_prompt = Some("look at OPS-31 again".into());
+        let sessions = vec![b, a];
+        let meta = crate::model::PrMeta {
+            repo: "acme/web".into(),
+            number: 42,
+            title: Some("ENG-7: new login".into()),
+            head: Some("feat/abc-9-login".into()),
+            ..Default::default()
+        };
+        let prs = crate::prview::build(&sessions, &[meta]);
+        let corpus = Corpus::new(&sessions, None, vec![None, None], &prs);
+        let hits = |q: &str| -> Vec<String> {
+            Ranker::default()
+                .rank(&sessions, &corpus, &parse(q), Opts::default())
+                .into_iter()
+                .map(|i| sessions[i].id[..4].to_string())
+                .collect()
+        };
+        for q in [
+            "#42",
+            "acme/web#42",
+            "https://github.com/acme/web/pull/42",
+            "https://github.com/Acme/Web/pull/42/files#diff-1",
+        ] {
+            assert_eq!(hits(q), ["aaaa"], "{q}");
+        }
+        // A ticket in the PR's title, the branch's own ticket, and a pasted Jira link.
+        assert_eq!(hits("ENG-7"), ["aaaa"]);
+        assert_eq!(hits("ABC-9"), ["aaaa"]);
+        assert_eq!(hits("https://acme.atlassian.net/browse/ENG-7"), ["aaaa"]);
+        // A key only named in a prompt (its prefix isn't trusted, so it's not in
+        // `tickets`) is still found when asked for exactly.
+        assert_eq!(hits("OPS-31"), ["bbbb"]);
+        assert!(hits("OPS-3").is_empty());
+        assert!(hits("#43").is_empty());
     }
 }

@@ -106,23 +106,43 @@ Press `?` (with an empty search) for every key and filter:
 | **Enter** | resume the session, or switch to it if it's already open (in Tasks / PRs: list that task's or PR's sessions) |
 | **Tab** / **Shift-Tab** | Sessions → Tasks → PRs |
 | `^v` | read the whole conversation (`/` find, `n`/`N` next/previous, `o` tool output, Enter to resume) |
-| `^b` / `^k` | open the PR / the Jira or Linear ticket in your browser |
-| `^e` | open the project in your editor (asks which one the first time) |
+| `^b` / `^k` | open the PR / the Jira or Linear ticket in your browser. When there are several, they're all listed: pick one with ↑↓ or 1-9, Enter opens it, `y` copies its link |
+| `^l` | open the project in your editor (asks which one the first time) |
 | `^o` | resume in a new tab of your terminal |
 | `^y` | copy `cd … && claude --resume …` |
 | `^s` | pin / unpin |
-| `^a` or `F2` | all actions: note, hide, export, describe with Claude, copy id, choose editor… |
+| `^x` or `F2` | all actions: note, hide, export, describe with Claude, copy id, choose editor… |
 | `^g` | toggle "sessions from here first" |
 | `^t` | hide one-off quick sessions (one prompt, no edits, no PRs) |
 | `^f` | full-text search over every prompt, reply and shell command |
 | `^d` | describe the session with Claude |
 | `^r` | re-index |
-| `←` / `→` | scroll the card |
+| `Shift-↑` / `Shift-↓` | scroll the card (also `←` / `→` while the search is empty) |
 | `?` or `F1` | keys and filters |
 | `Esc` | clear the search, or quit |
 
-**Alt works like Ctrl** (`Alt-b` = `^b`). Use it when tmux, zellij or your
-editor's terminal takes a Ctrl shortcut for itself.
+**Alt works like Ctrl** (`Alt-v` = `^v`). Use it when tmux, zellij or your
+editor's terminal takes a Ctrl shortcut for itself. The exceptions are
+`Alt-b`, `Alt-f` and `Alt-d`, which edit words in the search (that's what
+macOS terminals send for Option-← and Option-→).
+
+### Editing the search
+
+The search box edits like a shell prompt or a macOS text field:
+
+| Key | Action |
+|---|---|
+| `←` `→` | move the cursor |
+| `Option`/`Alt`-`←` `→`, `Ctrl`-`←` `→`, `Alt-b` `Alt-f` | move by word |
+| `Cmd`-`←` `→`, `Home` `End`, `^a` `^e` | start / end of the search |
+| `Shift` + any of the moves above | select; typing or pasting replaces the selection |
+| `Option`/`Alt`-`Backspace`, `^w` | delete the word before the cursor |
+| `Alt-d`, `Option`/`Alt`-`Delete` | delete the word after the cursor |
+| `Cmd`-`Backspace`, `^u` | delete to the start |
+
+The same keys work in the note prompt and in the conversation viewer's `/`.
+`Home` / `End` with an empty search (or `Ctrl-Home` / `Ctrl-End`) jump to
+the top / bottom of the list.
 
 ![The actions menu](https://raw.githubusercontent.com/nikostito/ccrumbs/main/docs/actions.png)
 
@@ -133,8 +153,8 @@ Filters can be combined with each other and with plain words, in the picker,
 
 | Filter | Matches |
 |---|---|
-| `#88`, `acme/web#88`, a PR URL | sessions linked to that PR (the one that created it first) |
-| `ABC-123`, `t:abc-123` | sessions linked to that ticket |
+| `#88`, `acme/web#88`, a PR URL | sessions linked to that PR (the one that created it first), including the ones the PRs view links through the PR's branch or body |
+| `ABC-123`, `t:abc-123`, a Jira or Linear URL | sessions linked to that ticket: in their branch or prompts, or in the title or branch of a PR they worked on |
 | `p:api` · `b:feat` · `f:ratelimit` | project · branch · a file the session edited |
 | `repo:acme/web` | the session's GitHub repo |
 | `@today` `@yesterday` `@week` `@month` `@3d` `@2w` `@12h` | last active in that window |
@@ -273,8 +293,11 @@ session's card lists the other sessions in its task.
 ## Tickets (Jira, Linear, …)
 
 Keys like `ABC-123` are picked up from branch names (`feature/ABC-123-login`,
-`you/eng-42-dark-mode`), prompts and titles. They show on the session card,
-are searchable, and group sessions into tasks. Press `^k` to open one. The
+`you/eng-42-dark-mode`), prompts and titles, and from the titles and branches
+of the PRs a session worked on. They show on the session card (all of them,
+however many), are searchable, also by pasting the ticket's link, and group
+sessions into tasks. Press `^k` to open one, or to list them all when there
+are several. The
 first time you do, ccrumbs asks for your tracker's address. You can paste
 your Jira site, your Linear workspace or any ticket link, or set it ahead of
 time:
@@ -294,7 +317,7 @@ some branch name; that keeps things like `UTF-8` out.
 
 ## Editors and terminal tabs
 
-`^e` (or `ccrumbs edit <id>`) opens the project in your editor. The first
+`^l` (or `ccrumbs edit <id>`) opens the project in your editor. The first
 time, ccrumbs lists the editors it finds and remembers your choice: VS Code,
 Cursor, Windsurf, Zed, Sublime Text, JetBrains IDEs, Neovim, Vim, Helix,
 Emacs and others. On macOS, that includes apps without their command-line
@@ -319,8 +342,8 @@ Ghostty, Warp, GNOME Terminal, Konsole, xfce4-terminal and Windows Terminal.
 
   ![Reading a session](https://raw.githubusercontent.com/nikostito/ccrumbs/main/docs/viewer.png)
 
-- Notes (`^a n`) appear on the card and are searchable. Pins (`^s`) keep the
-  sessions you're juggling at the top. Hiding (`^a h`) removes a session from
+- Notes (`^x n`) appear on the card and are searchable. Pins (`^s`) keep the
+  sessions you're juggling at the top. Hiding (`^x h`) removes a session from
   lists and search; `is:hidden` shows hidden sessions again.
 - `ccrumbs export <id>` writes the session as Markdown, ready for a PR
   description, a ticket or a teammate.

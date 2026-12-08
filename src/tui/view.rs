@@ -160,7 +160,7 @@ fn grouped_list(
 // ── Sessions ────────────────────────────────────────────────────────────────
 
 pub(super) fn session_list(f: &mut Frame, app: &mut App, area: Rect) {
-    let q = search::parse(&app.query);
+    let q = search::parse(app.query.as_str());
     let chronological = q.text.is_empty() && q.prs.is_empty() && !app.deep;
     let mut rows: Vec<Row> = Vec::new();
     let mut cur = String::new();
@@ -314,6 +314,15 @@ fn heading(lines: &mut Vec<Line<'static>>, t: &str) {
     lines.push(Line::from(Span::styled(t.to_uppercase(), head_style())));
 }
 
+/// A heading with a key hint after it, e.g. `TICKETS · 10   ^k opens one`.
+fn heading_hint(lines: &mut Vec<Line<'static>>, t: &str, hint: &str) {
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(t.to_uppercase(), head_style()),
+        Span::styled(format!("   {hint}"), Style::new().fg(th::faint())),
+    ]));
+}
+
 fn txt(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::new().fg(th::fg()))
 }
@@ -452,17 +461,31 @@ pub(super) fn session_card(f: &mut Frame, app: &App, area: Rect) {
         ("Prompts", vec![txt(prompts)]),
         Some(("Model", vec![txt(model)])),
     ));
-    if !s.tickets.is_empty() || s.compactions > 0 {
-        let t = s.tickets.join(", ");
-        let left = if t.is_empty() {
+    let tickets = app.session_tickets(me);
+    // All tickets fit on the fact line, or they get a section of their own below.
+    let tickets_inline = crate::text::width(&tickets.join(", ")) <= half.saturating_sub(11);
+    if !tickets.is_empty() || s.compactions > 0 {
+        let left = if tickets.is_empty() {
             ("", vec![])
-        } else {
+        } else if tickets_inline {
             (
-                "Ticket",
+                if tickets.len() == 1 {
+                    "Ticket"
+                } else {
+                    "Tickets"
+                },
                 vec![Span::styled(
-                    fit(&t, half - 11),
+                    tickets.join(", "),
                     Style::new().fg(th::teal()),
                 )],
+            )
+        } else {
+            (
+                "Tickets",
+                vec![
+                    Span::styled(format!("{} ", tickets.len()), Style::new().fg(th::teal())),
+                    Span::styled("· ^k lists them", dim()),
+                ],
             )
         };
         let right =
@@ -500,24 +523,34 @@ pub(super) fn session_card(f: &mut Frame, app: &App, area: Rect) {
         ))));
     }
 
-    let prs = s.pr_summary();
-    if !prs.is_empty() {
-        heading(
+    if !tickets_inline && !tickets.is_empty() {
+        heading_hint(
             &mut lines,
-            if prs.len() == 1 {
-                "Pull request"
-            } else {
-                "Pull requests"
-            },
+            &format!("Tickets · {}", tickets.len()),
+            "^k opens one",
         );
-        for (l, _) in prs {
-            let Some(e) = app
-                .pr_by_key
-                .get(&(l.repo.clone(), l.number))
-                .map(|&i| &app.prs[i])
-            else {
-                continue;
-            };
+        let mut row: Vec<Span> = Vec::new();
+        for (n, t) in tickets.iter().enumerate() {
+            if n > 0 {
+                row.push(Span::raw("  "));
+            }
+            row.push(Span::styled(t.clone(), Style::new().fg(th::teal())));
+        }
+        lines.push(Line::from(row));
+    }
+
+    let prs = app.session_pr_indices(me);
+    if !prs.is_empty() {
+        if prs.len() == 1 {
+            heading(&mut lines, "Pull request");
+        } else {
+            heading_hint(
+                &mut lines,
+                &format!("Pull requests · {}", prs.len()),
+                "^b opens one",
+            );
+        }
+        for e in prs.iter().map(|&i| &app.prs[i]) {
             let mut head = vec![Span::styled(e.key(), HEAD.fg(th::bright()))];
             if let Some(t) = e.title() {
                 head.push(txt(format!(
@@ -952,27 +985,23 @@ pub(super) fn header(f: &mut Frame, app: &App, top: Rect, split_x: u16) {
         tab(Tab::Prs, "PRs"),
     ];
     f.render_widget(Paragraph::new(Line::from(left)), top);
-    let mut q = vec![
-        Span::styled("› ", HEAD.fg(th::accent())),
-        Span::styled(app.query.clone(), Style::new().fg(th::bright())),
-    ];
-    q.push(Span::styled("█", Style::new().fg(th::accent())));
-    if app.query.is_empty() {
-        q.push(Span::styled(
-            " search   ? for filters & keys",
-            Style::new().fg(th::faint()),
-        ));
-    }
     // Search sits over the detail pane when there's room, else right after the tabs.
     let qx = if top.width >= 80 {
         split_x.max(30) + 2
     } else {
         26.min(top.width)
     };
-    let q_used = qx as usize
-        + 3
-        + crate::text::width(&app.query)
-        + if app.query.is_empty() { 31 } else { 0 };
+    let room = (top.width.saturating_sub(qx) as usize).saturating_sub(3);
+    let mut q = vec![Span::styled("› ", HEAD.fg(th::accent()))];
+    q.extend(field_spans(&app.query, room, th::accent()));
+    if app.query.is_empty() {
+        q.push(Span::styled(
+            " search   ? for filters & keys",
+            Style::new().fg(th::faint()),
+        ));
+    }
+    let q_used =
+        qx as usize + 2 + app.query.width(room) + if app.query.is_empty() { 31 } else { 0 };
     f.render_widget(
         Paragraph::new(Line::from(q)),
         Rect {
@@ -1106,6 +1135,16 @@ pub(super) fn popup(
     }
 }
 
+/// A text field with its block cursor in `accent` and the selection highlighted.
+pub(super) fn field_spans(l: &LineEdit, width: usize, accent: Color) -> Vec<Span<'static>> {
+    l.spans(
+        width,
+        Style::new().fg(th::bright()),
+        Style::new().fg(th::bg()).bg(accent),
+        Style::new().fg(th::bright()).bg(th::sel()),
+    )
+}
+
 pub(super) fn footer(f: &mut Frame, app: &App, bottom: Rect) {
     let line = if let Some((kind, text)) = &app.input {
         let (label, hint) = match kind {
@@ -1118,12 +1157,12 @@ pub(super) fn footer(f: &mut Frame, app: &App, bottom: Rect) {
                 "   enter save & open · esc cancel",
             ),
         };
-        Line::from(vec![
-            Span::styled(label, HEAD.fg(th::amber())),
-            Span::raw(text.clone()),
-            Span::styled("█", Style::new().fg(th::amber())),
-            Span::styled(hint, dim()),
-        ])
+        let room = (bottom.width as usize)
+            .saturating_sub(crate::text::width(&label) + crate::text::width(hint));
+        let mut v = vec![Span::styled(label, HEAD.fg(th::amber()))];
+        v.extend(field_spans(text, room.max(10), th::amber()));
+        v.push(Span::styled(hint, dim()));
+        Line::from(v)
     } else if !app.status.is_empty() {
         Line::from(Span::styled(
             format!(" {}", app.status),
@@ -1140,9 +1179,10 @@ pub(super) fn footer(f: &mut Frame, app: &App, bottom: Rect) {
             _ => k("enter", "its sessions"),
         }
         k("^v", "read");
-        k("^b", "PR");
-        k("^e", "editor");
-        k("^a", "actions");
+        k("^b", "PRs");
+        k("^k", "tickets");
+        k("^l", "editor");
+        k("^x", "actions");
         k("tab", "views");
         k("?", "all keys");
         Line::from(v)
@@ -1164,22 +1204,29 @@ pub(super) fn help(f: &mut Frame, area: Rect) {
         ))
     };
     let items = vec![
-        h("Keys  (Alt works like Ctrl)"),
+        h("Keys  (Alt works like Ctrl, but Alt-b/f/d edit words)"),
         k("enter", "resume (in Tasks / PRs: list its sessions)"),
         k("tab  shift-tab", "Sessions · Tasks · PRs"),
         k("^v", "read the conversation"),
-        k("^b  ^k", "open its PR · its ticket"),
-        k("^e", "open in your editor (^a i: change editor)"),
+        k("^b  ^k", "all its PRs · all its tickets (enter opens)"),
+        k("^l", "open in your editor (^x i: change editor)"),
         k("^o  ^y", "resume in a new tab · copy the command"),
         k("^s", "pin / unpin"),
-        k("^a  F2", "all actions (note, hide, export, describe…)"),
+        k("^x  F2", "all actions (note, hide, export, describe…)"),
         k("^g  ^t  ^f", "here first · hide quick · full-text"),
-        k("← →", "scroll the details"),
+        k("shift ↑ ↓", "scroll the details (← → too, if no search)"),
         k("esc", "clear the search, or quit"),
         Line::raw(""),
+        h("Editing the search"),
+        k("← →  home end", "move · ^a ^e, cmd ← → also go to the ends"),
+        k("alt/ctrl ← →", "move by word (alt-b, alt-f)"),
+        k("shift + moves", "select; typing replaces the selection"),
+        k("alt/ctrl ⌫  ^w", "delete a word · alt-d the word after"),
+        k("^u", "delete to the start (cmd ⌫)"),
+        Line::raw(""),
         h("Search filters"),
-        k("#88  repo#88", "sessions linked to a PR"),
-        k("ABC-123", "sessions linked to a ticket"),
+        k("#88  repo#88", "sessions linked to a PR, or paste its link"),
+        k("ABC-123", "sessions linked to a ticket, or paste its link"),
         k("p:  b:  f:", "project · branch · a file it edited"),
         k("@today  @3d", "@yesterday · @week · @month · @2w"),
         k("ctx:>80", "context fill"),

@@ -512,7 +512,7 @@ fn real_main() -> Result<()> {
             q.project.extend(project.map(|p| p.to_lowercase()));
             let prs = prview::build(&sessions, &db.load_prs()?);
             let (_, task_of) = tasks::build(&sessions, &prs);
-            let corpus = search::Corpus::new(&sessions, None, task_of);
+            let corpus = search::Corpus::new(&sessions, None, task_of, &prs);
             let hits =
                 search::Ranker::default().rank(&sessions, &corpus, &q, search::Opts::default());
             if hits.is_empty() {
@@ -1026,7 +1026,7 @@ fn go(db: &mut Db, cfg: &Config, query: &str, print: bool, again: bool) -> Resul
     let prs = prview::build(&sessions, &db.load_prs()?);
     let (_, task_of) = tasks::build(&sessions, &prs);
     let ctx = context::Context::detect();
-    let corpus = search::Corpus::new(&sessions, ctx.as_ref(), task_of);
+    let corpus = search::Corpus::new(&sessions, ctx.as_ref(), task_of, &prs);
     let opts = search::Opts {
         here_first: true,
         hide_quick: false,
@@ -1265,7 +1265,16 @@ fn log_cmd(
         (None, None) => (worklog::parse_since("week", today).unwrap_or(today), today),
     };
     let q = search::parse(query);
-    let keep = |s: &SessionRow| search::passes(s, None, &q) && (all || !search::is_quick(s));
+    let prs = prview::build(&sessions, &db.load_prs()?);
+    let (_, task_of) = tasks::build(&sessions, &prs);
+    let corpus = search::Corpus::new(&sessions, None, task_of, &prs);
+    let ok: std::collections::HashSet<&str> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| search::passes(s, corpus.at(*i), &q))
+        .map(|(_, s)| s.id.as_str())
+        .collect();
+    let keep = |s: &SessionRow| ok.contains(s.id.as_str()) && (all || !search::is_quick(s));
     let days = worklog::build(&sessions, from, to, created, keep);
     if days.is_empty() {
         let span = if from == to {

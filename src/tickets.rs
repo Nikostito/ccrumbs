@@ -65,6 +65,43 @@ pub fn from_text(text: &str) -> Vec<String> {
     out
 }
 
+/// The ticket a pasted issue-tracker link points at: Jira (`…/browse/ABC-123`,
+/// `?selectedIssue=ABC-123`), Linear (`…/issue/ENG-42/slug`), or any other non-GitHub
+/// URL with one key in it.
+pub fn from_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains(".atlassian.net/"))
+        || lower.contains("github.com/")
+    {
+        return None;
+    }
+    let pick = |c: regex::Captures| {
+        let p = c[1].to_ascii_uppercase();
+        ok_prefix(&p).then(|| format!("{p}-{}", &c[2]))
+    };
+    if let Some(k) = IN_URL_PATH.captures(url).and_then(pick) {
+        return Some(k);
+    }
+    let all: Vec<String> = IN_URL_ANY.captures_iter(url).filter_map(pick).collect();
+    match all.as_slice() {
+        [k] => Some(k.clone()),
+        _ => all
+            .into_iter()
+            .find(|k| k.chars().all(|c| !c.is_ascii_lowercase())),
+    }
+}
+
+static IN_URL_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:/browse/|/issues?/|[?&]selectedIssue=)([a-z][a-z0-9]{1,9})-([1-9][0-9]{0,5})\b",
+    )
+    .unwrap()
+});
+static IN_URL_ANY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b([a-z][a-z0-9]{1,9})-([1-9][0-9]{0,5})\b").unwrap());
+
 pub fn prefix(key: &str) -> &str {
     key.split('-').next().unwrap_or(key)
 }
@@ -100,6 +137,31 @@ mod tests {
             vec!["ABC-123", "ENG-7"]
         );
         assert!(from_text("use sha-256 and ISO-8601").is_empty());
+    }
+
+    #[test]
+    fn url_keys() {
+        let k = |u: &str| from_url(u);
+        assert_eq!(
+            k("https://acme.atlassian.net/browse/ABC-123").as_deref(),
+            Some("ABC-123")
+        );
+        assert_eq!(
+            k("https://acme.atlassian.net/jira/software/projects/ABC/boards/1?selectedIssue=ABC-77")
+                .as_deref(),
+            Some("ABC-77")
+        );
+        assert_eq!(
+            k("https://linear.app/acme/issue/ENG-42/fix-the-thing").as_deref(),
+            Some("ENG-42")
+        );
+        assert_eq!(
+            k("https://linear.app/acme/issue/eng-42").as_deref(),
+            Some("ENG-42")
+        );
+        assert_eq!(k("https://github.com/acme/web/pull/12"), None);
+        assert_eq!(k("ABC-123"), None);
+        assert_eq!(k("https://example.com/"), None);
     }
 
     #[test]
