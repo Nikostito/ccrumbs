@@ -124,6 +124,8 @@ pub struct ParsedSession {
     pub commands_run: u32,
     pub tests_ran: bool,
     pub commits: u32,
+    /// Commits the session made (abbreviated SHAs, from `git commit` output).
+    pub commit_shas: Vec<String>,
     pub tokens_in: u64,
     pub tokens_out: u64,
     /// Context size (tokens) at the last main-thread reply.
@@ -169,6 +171,8 @@ pub struct SessionRow {
     pub files_edited: Vec<String>,
     pub tests_ran: bool,
     pub commits: u32,
+    /// Commits the session made (abbreviated SHAs).
+    pub commit_shas: Vec<String>,
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub context_tokens: u64,
@@ -188,6 +192,9 @@ pub struct SessionRow {
     pub prs: Vec<PrLink>,
     /// Transcript file no longer on disk (purged by Claude Code's retention).
     pub missing: bool,
+    /// ccrumbs kept a copy of the transcript (see `keep`), so a missing one can
+    /// still be read and resumed.
+    pub kept: bool,
     /// Claude's last reply (capped).
     pub last_reply: Option<String>,
     pub todos: Vec<Todo>,
@@ -200,6 +207,11 @@ pub struct SessionRow {
 }
 
 impl SessionRow {
+    /// Open in a running `claude` that's waiting for you (or may need your OK).
+    pub fn waiting(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| l.activity.needs_you())
+    }
+
     /// Best available title: your own rename > AI title > Claude's summary > first prompt.
     pub fn title(&self) -> String {
         self.custom_title

@@ -23,11 +23,15 @@ pub struct Config {
     /// TUI colors: "dark" (own gray-black theme, default) or "terminal" (your terminal's palette).
     pub theme: String,
     /// Command that opens a project, e.g. "cursor", "open -a \"PyCharm\"", "nvim".
-    /// Unset: ccrumbs asks the first time (Ctrl-E) and remembers.
+    /// Unset: ccrumbs asks the first time (^l) and remembers.
     pub editor: Option<String>,
     /// Check your open PRs' status (CI, reviews, conflicts) in the background when the
     /// picker opens, at most every 10 minutes. Needs `gh`. Default: on.
     pub refresh_prs: bool,
+    /// Keep a link to every transcript in `~/.ccrumbs/transcripts`, so sessions
+    /// Claude Code deletes after `cleanupPeriodDays` can still be read and resumed.
+    /// Default: on.
+    pub keep_transcripts: bool,
 }
 
 static TICKETS: std::sync::RwLock<std::collections::BTreeMap<String, String>> =
@@ -131,6 +135,7 @@ impl Default for Config {
             theme: "dark".into(),
             editor: None,
             refresh_prs: true,
+            keep_transcripts: true,
         }
     }
 }

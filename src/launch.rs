@@ -7,10 +7,29 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub fn resume_command(s: &SessionRow) -> String {
-    format!(
+    resume_command_with(s, None)
+}
+
+/// The resume command, with a first message for Claude when `prompt` is given.
+pub fn resume_command_with(s: &SessionRow, prompt: Option<&str>) -> String {
+    let mut c = format!(
         "cd {} && claude --resume {}",
         shell_quote(&s.resume_dir()),
         shell_quote(&s.id)
+    );
+    if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) {
+        c.push(' ');
+        c.push_str(&shell_quote(p));
+    }
+    c
+}
+
+/// Start a new session in `s`'s directory with `prompt` as its first message.
+pub fn fresh_command(s: &SessionRow, prompt: &str) -> String {
+    format!(
+        "cd {} && claude {}",
+        shell_quote(&s.resume_dir()),
+        shell_quote(prompt)
     )
 }
 
@@ -37,7 +56,25 @@ pub fn already_open(s: &SessionRow) -> Result<Option<String>> {
     }
 }
 
+/// Put back a transcript Claude Code deleted (from ccrumbs' kept copy), so
+/// `claude --resume` finds it. Says so on stderr when it did.
+pub fn prepare(s: &SessionRow) -> Result<()> {
+    if s.missing && crate::keep::restore(s)? {
+        eprintln!(
+            "Restored the transcript Claude Code had deleted: {}",
+            s.path
+        );
+    }
+    Ok(())
+}
+
 pub fn resume_here(s: &SessionRow) -> Result<()> {
+    resume_here_with(s, None)
+}
+
+/// Resume in place; `prompt` becomes the first thing you say to Claude.
+pub fn resume_here_with(s: &SessionRow, prompt: Option<&str>) -> Result<()> {
+    prepare(s)?;
     let dir = s.resume_dir();
     if !Path::new(&dir).is_dir() {
         bail!(
@@ -45,9 +82,40 @@ pub fn resume_here(s: &SessionRow) -> Result<()> {
             resume_command(s)
         );
     }
-    eprintln!("→ {}", resume_command(s));
+    let prompt = prompt.filter(|p| !p.trim().is_empty());
+    eprintln!(
+        "→ {}",
+        match prompt {
+            Some(_) => format!("{} \"…\"", resume_command(s)),
+            None => resume_command(s),
+        }
+    );
     let mut cmd = program("claude");
     cmd.arg("--resume").arg(&s.id).current_dir(&dir);
+    if let Some(p) = prompt {
+        cmd.arg(p);
+    }
+    exec(cmd)
+}
+
+/// Start a new `claude` in `s`'s directory with `prompt` as its first message.
+pub fn start_fresh(s: &SessionRow, prompt: &str) -> Result<()> {
+    let dir = s.resume_dir();
+    if !Path::new(&dir).is_dir() {
+        bail!("the session's directory {dir} no longer exists");
+    }
+    eprintln!(
+        "→ cd {} && claude \"<hand-off from {}>\"",
+        shell_quote(&dir),
+        s.short_id()
+    );
+    let mut cmd = program("claude");
+    cmd.arg(prompt).current_dir(&dir);
+    exec(cmd)
+}
+
+/// Replace this process with `cmd` (on Windows: run it and exit with its code).
+fn exec(mut cmd: Command) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -146,6 +214,7 @@ pub fn copy(text: &str) -> bool {
 /// Open a new tab in the terminal you're using, running the resume command.
 /// Returns a status message saying what happened.
 pub fn open_tab(s: &SessionRow) -> Result<String> {
+    prepare(s)?;
     let dir = s.resume_dir();
     if !Path::new(&dir).is_dir() {
         bail!("directory {dir} no longer exists");
