@@ -182,7 +182,12 @@ pub(super) fn session_list(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 0
             };
-            let (g, suffix) = if s.pinned {
+            let (g, suffix) = if s.waiting() {
+                (
+                    "Waiting for you".to_string(),
+                    "open, and Claude is done or needs your OK".to_string(),
+                )
+            } else if s.pinned {
                 ("Pinned".to_string(), String::new())
             } else if !s.needs.is_empty() {
                 (
@@ -221,6 +226,15 @@ pub(super) fn session_list(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             "  Nothing matches. Esc clears the search."
         };
+        let msg = if app.shown.is_empty()
+            && !app.sessions.is_empty()
+            && !app.only.is_empty()
+            && app.query.is_empty()
+        {
+            "  No sessions in the chosen projects. Esc shows every project."
+        } else {
+            msg
+        };
         f.render_widget(
             Paragraph::new(Span::styled(msg, dim())),
             Rect {
@@ -248,7 +262,17 @@ pub(super) fn session_list(f: &mut Frame, app: &mut App, area: Rect) {
             let i = shown[k];
             let s = &sessions[i];
             let tier = if here_first { corpus.tier[i] } else { 0 };
-            let marker = if !s.needs.is_empty() {
+            let marker = if let Some(l) = s.live.as_ref().filter(|l| l.activity.needs_you()) {
+                let ch = if l.activity == crate::live::Activity::Waiting {
+                    "◆"
+                } else {
+                    "◇"
+                };
+                Span::styled(
+                    ch,
+                    Style::new().fg(th::amber()).add_modifier(Modifier::BOLD),
+                )
+            } else if !s.needs.is_empty() {
                 Span::styled("!", Style::new().fg(th::red()).add_modifier(Modifier::BOLD))
             } else if s.live.is_some() {
                 Span::styled("►", Style::new().fg(th::green()))
@@ -261,14 +285,26 @@ pub(super) fn session_list(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Span::raw(" ")
             };
-            let style = if s.missing {
+            let style = if s.missing && !s.kept {
                 dim()
             } else {
                 Style::new().fg(th::fg())
             };
             let ts = s.ended.as_deref().or(s.started.as_deref());
             let grouped_apart = s.pinned || !s.needs.is_empty() || s.live.is_some();
-            let right = if chronological && !grouped_apart && tier == 0 {
+            let right = if let Some(l) = s.live.as_ref().filter(|l| l.activity.needs_you()) {
+                // How long it's been waiting.
+                let since = l.since.map(|t| t.to_rfc3339());
+                format!(
+                    "{} {}",
+                    if l.activity == crate::live::Activity::Waiting {
+                        "idle"
+                    } else {
+                        "ok?"
+                    },
+                    age(since.as_deref())
+                )
+            } else if chronological && !grouped_apart && tier == 0 {
                 when_label(ts)
             } else {
                 age(ts)
@@ -398,12 +434,25 @@ pub(super) fn session_card(f: &mut Frame, app: &App, area: Rect) {
         " · {}",
         ago(s.ended.as_deref().or(s.started.as_deref()))
     ));
-    let state = if s.missing {
+    let state = if s.missing && s.kept {
+        Span::styled(
+            " · deleted by Claude Code, kept by ccrumbs",
+            Style::new().fg(th::amber()),
+        )
+    } else if s.missing {
         Span::styled(" · transcript deleted", Style::new().fg(th::red()))
     } else if let Some(l) = &s.live {
+        let (what, color) = match l.activity {
+            crate::live::Activity::Working => ("open now, working", th::green()),
+            crate::live::Activity::Waiting => ("open now, waiting for you", th::amber()),
+            crate::live::Activity::Blocked => (
+                "open now, running a tool or waiting for your OK",
+                th::amber(),
+            ),
+        };
         Span::styled(
-            format!(" · open now ({}) — Enter switches to it", l.tty),
-            Style::new().fg(th::green()),
+            format!(" · {what} ({}) — Enter switches to it", l.tty),
+            Style::new().fg(color),
         )
     } else if s.cloud_id.is_some() || s.entrypoint.as_deref() == Some("remote") {
         Span::styled(" · claude.ai session", dim())
@@ -502,6 +551,10 @@ pub(super) fn session_card(f: &mut Frame, app: &App, area: Rect) {
                 txt(n.clone()),
             ]));
         }
+        lines.push(Line::from(Span::styled(
+            "alt-enter (or ^x r) resumes it with a prompt to fix this",
+            Style::new().fg(th::faint()),
+        )));
     }
 
     heading(&mut lines, "What happened");
@@ -521,6 +574,10 @@ pub(super) fn session_card(f: &mut Frame, app: &App, area: Rect) {
             "Context is {pct}% full: resume to wrap up, or start a fresh session in {} so you don't hit compaction.",
             home_short(&s.resume_dir())
         ))));
+        lines.push(Line::from(Span::styled(
+            "^x f starts one with a hand-off brief: goal, to-dos, files, PRs, last reply",
+            Style::new().fg(th::faint()),
+        )));
     }
 
     if !tickets_inline && !tickets.is_empty() {
@@ -960,6 +1017,228 @@ pub(super) fn pr_card(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+// ── Projects ────────────────────────────────────────────────────────────────
+
+pub(super) fn project_list(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.proj_shown.is_empty() {
+        let msg = if app.projects.is_empty() {
+            "  No sessions yet."
+        } else {
+            "  No project matches. Esc clears the search."
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(msg, dim())),
+            Rect {
+                y: area.y + 1,
+                ..area
+            },
+        );
+        return;
+    }
+    let here = app
+        .launch_dir
+        .as_deref()
+        .map(crate::text::home_short)
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut cur: Option<bool> = None;
+    for (k, &pi) in app.proj_shown.iter().enumerate() {
+        let under = app.projects[pi].under_here;
+        if cur != Some(under) {
+            if !rows.is_empty() {
+                rows.push(Row::Gap);
+            }
+            let (head, sub) = if under {
+                (
+                    format!("Under {here}"),
+                    "where you started ccrumbs".to_string(),
+                )
+            } else if cur.is_some() || app.launch_dir.is_some() {
+                ("Elsewhere".to_string(), String::new())
+            } else {
+                ("Projects".to_string(), String::new())
+            };
+            rows.push(Row::Head(head, sub));
+            cur = Some(under);
+        }
+        rows.push(Row::Item(k));
+    }
+    let selected = app.proj_list.selected();
+    let mut offset = app.offsets[3];
+    let (projects, shown, only) = (&app.projects, &app.proj_shown, &app.only);
+    grouped_list(
+        f,
+        Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(1),
+            ..area
+        },
+        &rows,
+        selected,
+        &mut offset,
+        |k, _| {
+            let p = &projects[shown[k]];
+            let on = only.contains(&p.root);
+            let marker = if on {
+                Span::styled(
+                    "✓",
+                    Style::new().fg(th::green()).add_modifier(Modifier::BOLD),
+                )
+            } else if p.waiting > 0 {
+                Span::styled(
+                    "◆",
+                    Style::new().fg(th::amber()).add_modifier(Modifier::BOLD),
+                )
+            } else if p.open > 0 {
+                Span::styled("►", Style::new().fg(th::green()))
+            } else {
+                Span::raw(" ")
+            };
+            let style = if only.is_empty() || on {
+                Style::new().fg(th::fg())
+            } else {
+                dim()
+            };
+            let right = format!("{} · {}", p.sessions.len(), age(p.last.as_deref()));
+            (marker, p.name().to_string(), style, right)
+        },
+    );
+    app.offsets[3] = offset;
+}
+
+pub(super) fn project_card(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = app.selected_project() else {
+        return;
+    };
+    let a = card_area(area);
+    let w = a.width as usize;
+    let on = app.only.contains(&p.root);
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+        p.name().to_string(),
+        HEAD.fg(th::bright()),
+    ))];
+    let mut sub = crate::text::home_short(&p.root);
+    if let Some(r) = &p.repo {
+        sub.push_str(&format!(" · {r}"));
+    }
+    lines.push(Line::from(Span::styled(sub, dim())));
+    lines.push(Line::raw(""));
+    let state = if app.only.is_empty() {
+        Span::styled(
+            "Every project is shown. Enter shows this one only; Enter on others adds them.",
+            dim(),
+        )
+    } else if on {
+        Span::styled(
+            format!(
+                "✓ Shown ({} of {} projects). Enter takes it out.",
+                app.only.len(),
+                app.projects.len()
+            ),
+            Style::new().fg(th::green()),
+        )
+    } else {
+        Span::styled(
+            format!(
+                "Hidden: the lists show {} other project{}. Enter adds this one.",
+                app.only.len(),
+                if app.only.len() == 1 { "" } else { "s" }
+            ),
+            Style::new().fg(th::amber()),
+        )
+    };
+    lines.push(Line::from(state));
+    let mut facts_line = vec![txt(format!(
+        "{} session{}",
+        p.sessions.len(),
+        if p.sessions.len() == 1 { "" } else { "s" }
+    ))];
+    let mut fact = |t: String, c: Color| {
+        facts_line.push(Span::styled("  ·  ", dim()));
+        facts_line.push(Span::styled(t, Style::new().fg(c)));
+    };
+    if p.waiting > 0 {
+        fact(format!("{} waiting for you", p.waiting), th::amber());
+    }
+    if p.open > p.waiting {
+        fact(format!("{} open", p.open - p.waiting), th::green());
+    }
+    if p.needs > 0 {
+        fact(format!("{} PR news", p.needs), th::red());
+    }
+    if p.cost_usd > 0.0 {
+        fact(format!("${:.2}", p.cost_usd), th::dim());
+    }
+    fact(format!("last {}", age(p.last.as_deref())), th::dim());
+    lines.push(Line::raw(""));
+    lines.push(Line::from(facts_line));
+    heading(&mut lines, "Latest sessions");
+    for &i in p.sessions.iter().take(8) {
+        let s = &app.sessions[i];
+        let mark = if s.waiting() {
+            Span::styled("◆ ", Style::new().fg(th::amber()))
+        } else if s.live.is_some() {
+            Span::styled("► ", Style::new().fg(th::green()))
+        } else {
+            Span::raw("  ")
+        };
+        lines.push(Line::from(vec![
+            mark,
+            txt(fit(&s.title(), w.saturating_sub(14))),
+            Span::styled(format!("  {}", age(s.ended.as_deref())), dim()),
+        ]));
+    }
+    if p.sessions.len() > 8 {
+        lines.push(Line::from(Span::styled(
+            format!("  … and {} more", p.sessions.len() - 8),
+            dim(),
+        )));
+    }
+    let this = app
+        .proj_list
+        .selected()
+        .and_then(|k| app.proj_shown.get(k))
+        .copied();
+    let open_prs: Vec<&PrEntry> = app
+        .prs
+        .iter()
+        .filter(|e| e.state() == Some("open"))
+        .filter(|e| {
+            e.links.iter().any(|l| {
+                l.session
+                    .is_some_and(|s| app.project_of.get(s).copied() == this)
+            })
+        })
+        .collect();
+    if !open_prs.is_empty() {
+        heading(&mut lines, "Open PRs");
+        for e in open_prs.iter().take(8) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("#{}  ", e.number), Style::new().fg(th::accent())),
+                txt(fit(e.title().unwrap_or(""), w.saturating_sub(10))),
+            ]));
+        }
+    }
+    heading(&mut lines, "Keys");
+    for (key, what) in [
+        ("enter", "add to / take out of the projects shown"),
+        ("alt-enter", "show only this project (again: every project)"),
+        ("esc", "show every project again"),
+        ("^x j", "from any view: only the selection's project"),
+    ] {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{key:<11}"), Style::new().fg(th::accent())),
+            Span::styled(what, dim()),
+        ]));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.preview_scroll, 0)),
+        a,
+    );
+}
+
 // ── Chrome ──────────────────────────────────────────────────────────────────
 
 pub(super) fn header(f: &mut Frame, app: &App, top: Rect, split_x: u16) {
@@ -983,13 +1262,15 @@ pub(super) fn header(f: &mut Frame, app: &App, top: Rect, split_x: u16) {
         tab(Tab::Tasks, "Tasks"),
         Span::raw(" "),
         tab(Tab::Prs, "PRs"),
+        Span::raw(" "),
+        tab(Tab::Projects, "Projects"),
     ];
     f.render_widget(Paragraph::new(Line::from(left)), top);
     // Search sits over the detail pane when there's room, else right after the tabs.
     let qx = if top.width >= 80 {
         split_x.max(30) + 2
     } else {
-        26.min(top.width)
+        37.min(top.width)
     };
     let room = (top.width.saturating_sub(qx) as usize).saturating_sub(3);
     let mut q = vec![Span::styled("› ", HEAD.fg(th::accent()))];
@@ -1011,6 +1292,17 @@ pub(super) fn header(f: &mut Frame, app: &App, top: Rect, split_x: u16) {
         },
     );
     let mut right: Vec<Span> = Vec::new();
+    if !app.only.is_empty() {
+        let label = if app.only.len() == 1 {
+            crate::text::file_name(app.only.iter().next().unwrap()).to_string()
+        } else {
+            format!("{} projects", app.only.len())
+        };
+        right.push(Span::styled(
+            format!("▣ {label}  "),
+            Style::new().fg(th::amber()),
+        ));
+    }
     if app.deep {
         right.push(Span::styled("full-text  ", Style::new().fg(th::amber())));
     }
@@ -1156,6 +1448,10 @@ pub(super) fn footer(f: &mut Frame, app: &App, bottom: Rect) {
                 format!(" Link for {prefix} tickets (Jira/Linear address or any ticket URL): "),
                 "   enter save & open · esc cancel",
             ),
+            InputKind::ResumePrompt { .. } => (
+                " Resume and say: ".to_string(),
+                "   enter resume · esc cancel",
+            ),
         };
         let room = (bottom.width as usize)
             .saturating_sub(crate::text::width(&label) + crate::text::width(hint));
@@ -1176,6 +1472,13 @@ pub(super) fn footer(f: &mut Frame, app: &App, bottom: Rect) {
         };
         match app.tab {
             Tab::Sessions => k("enter", "resume"),
+            Tab::Projects => {
+                k("enter", "show / hide");
+                k("alt-enter", "only this");
+                if !app.only.is_empty() {
+                    k("esc", "show all");
+                }
+            }
             _ => k("enter", "its sessions"),
         }
         k("^v", "read");
@@ -1206,16 +1509,22 @@ pub(super) fn help(f: &mut Frame, area: Rect) {
     let items = vec![
         h("Keys  (Alt works like Ctrl, but Alt-b/f/d edit words)"),
         k("enter", "resume (in Tasks / PRs: list its sessions)"),
-        k("tab  shift-tab", "Sessions · Tasks · PRs"),
+        k("alt-enter", "resume with a message, or a fix"),
+        k("tab  shift-tab", "Sessions · Tasks · PRs · Projects"),
         k("^v", "read the conversation"),
         k("^b  ^k", "all its PRs · all its tickets (enter opens)"),
         k("^l", "open in your editor (^x i: change editor)"),
         k("^o  ^y", "resume in a new tab · copy the command"),
         k("^s", "pin / unpin"),
         k("^x  F2", "all actions (note, hide, export, describe…)"),
+        k("^x f  ^x j", "hand-off brief · show only its project"),
         k("^g  ^t  ^f", "here first · hide quick · full-text"),
         k("shift ↑ ↓", "scroll the details (← → too, if no search)"),
-        k("esc", "clear the search, or quit"),
+        k("esc", "clear the search, show all projects, or quit"),
+        Line::raw(""),
+        h("Projects view"),
+        k("enter", "show / hide the project in the other views"),
+        k("alt-enter", "show only this project (again: all)"),
         Line::raw(""),
         h("Editing the search"),
         k("← →  home end", "move · ^a ^e, cmd ← → also go to the ends"),
@@ -1225,17 +1534,15 @@ pub(super) fn help(f: &mut Frame, area: Rect) {
         k("^u", "delete to the start (cmd ⌫)"),
         Line::raw(""),
         h("Search filters"),
-        k("#88  repo#88", "sessions linked to a PR, or paste its link"),
-        k("ABC-123", "sessions linked to a ticket, or paste its link"),
+        k("#88  repo#88", "linked to a PR, or paste its link"),
+        k("ABC-123", "linked to a ticket, or paste its link"),
         k("p:  b:  f:", "project · branch · a file it edited"),
         k("@today  @3d", "@yesterday · @week · @month · @2w"),
         k("ctx:>80", "context fill"),
         k("has:pr has:note", "is:pinned · is:hidden"),
         k("is:open is:needs", "open right now · its PR needs you"),
-        k(
-            "on:tuesday",
-            "active that day (on:yesterday, on:2026-11-17)",
-        ),
+        k("is:waiting", "open, and Claude is done or needs your OK"),
+        k("on:tuesday", "active that day (also yesterday, 2026-11-17)"),
     ];
     popup(
         f,

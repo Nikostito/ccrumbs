@@ -18,6 +18,159 @@ pub struct Live {
     pub tty: String,
     /// Matched by `--resume <id>`, not guessed from the directory.
     pub exact: bool,
+    /// What it's doing, from the end of its transcript.
+    pub activity: Activity,
+    /// When the transcript was last written.
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What an open session is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Activity {
+    /// Claude is generating, or running a tool.
+    #[default]
+    Working,
+    /// Claude finished its turn (or asked you a question): your move.
+    Waiting,
+    /// A tool call has been pending for a while: it's still running, or Claude
+    /// Code is asking for your permission.
+    Blocked,
+}
+
+impl Activity {
+    /// Waiting on you (or quite possibly so).
+    pub fn needs_you(self) -> bool {
+        self != Activity::Working
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Activity::Working => "working",
+            Activity::Waiting => "waiting for you",
+            Activity::Blocked => "may need your OK",
+        }
+    }
+}
+
+/// A tool call pending this long is probably waiting for permission.
+const BLOCKED_AFTER_SECS: i64 = 30;
+/// A finished turn this fresh may still be followed by a tool call.
+const SETTLE_SECS: i64 = 2;
+/// Tools that wait for your answer by design.
+const ASKS_YOU: &[&str] = &["AskUserQuestion", "ExitPlanMode"];
+
+/// The last thing that happened in a transcript.
+#[derive(Debug, PartialEq, Eq)]
+enum Last {
+    /// Claude replied without calling a tool, or you interrupted it, or ran a
+    /// local command (`/model`, `/clear`…).
+    TurnEnded,
+    /// Claude called a tool (named) and no result is in yet.
+    ToolPending(String),
+    /// A prompt or tool result Claude is working on.
+    Busy,
+}
+
+/// Read the last records of a transcript (JSONL text, newest last).
+fn last_event(tail: &str) -> Option<Last> {
+    for line in tail.lines().rev() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let content = v.pointer("/message/content");
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("assistant") => {
+                let tool = content
+                    .and_then(|c| c.as_array())
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .rev()
+                            .find(|i| i.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                    })
+                    .map(|t| {
+                        t.get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    });
+                return Some(match tool {
+                    Some(name) => Last::ToolPending(name),
+                    None => Last::TurnEnded,
+                });
+            }
+            Some("user") => {
+                if v.get("isMeta").and_then(|m| m.as_bool()) == Some(true) {
+                    continue;
+                }
+                let text = match content {
+                    Some(serde_json::Value::String(t)) => t.clone(),
+                    Some(serde_json::Value::Array(items)) => {
+                        if items
+                            .iter()
+                            .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+                        {
+                            return Some(Last::Busy);
+                        }
+                        items
+                            .iter()
+                            .filter_map(|i| i.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                    _ => continue,
+                };
+                let t = text.trim_start();
+                let local = t.starts_with("<command-name>")
+                    || t.starts_with("<local-command-stdout>")
+                    || t.starts_with("<local-command-stderr>")
+                    || t.starts_with("[Request interrupted");
+                return Some(if local { Last::TurnEnded } else { Last::Busy });
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// What the session writing `path` is doing, judged from its transcript's end and
+/// how long ago it was written.
+pub fn activity(path: &str) -> (Activity, Option<chrono::DateTime<chrono::Utc>>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return (Activity::Working, None);
+    };
+    let modified = f
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .map(chrono::DateTime::<chrono::Utc>::from);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(256 * 1024);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return (Activity::Working, modified);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    // Drop the first, probably partial, line when reading from the middle.
+    let tail = if start > 0 {
+        text.split_once('\n').map(|(_, r)| r).unwrap_or("")
+    } else {
+        &text
+    };
+    let quiet = modified
+        .map(|m| (chrono::Utc::now() - m).num_seconds())
+        .unwrap_or(0);
+    (judge(last_event(tail), quiet), modified)
+}
+
+fn judge(last: Option<Last>, quiet_secs: i64) -> Activity {
+    match last {
+        Some(Last::TurnEnded) if quiet_secs >= SETTLE_SECS => Activity::Waiting,
+        Some(Last::ToolPending(name)) if ASKS_YOU.contains(&name.as_str()) => Activity::Waiting,
+        Some(Last::ToolPending(_)) if quiet_secs >= BLOCKED_AFTER_SECS => Activity::Blocked,
+        _ => Activity::Working,
+    }
 }
 
 impl Live {
@@ -304,10 +457,13 @@ pub fn annotate(sessions: &mut [SessionRow]) {
         })
         .collect();
     for (i, k, exact) in assign(&view, &running, chrono::Utc::now()) {
+        let (activity, since) = activity(&sessions[i].path);
         sessions[i].live = Some(Live {
             pid: running[k].pid,
             tty: running[k].tty.clone(),
             exact,
+            activity,
+            since,
         });
     }
 }
@@ -514,6 +670,49 @@ mod tests {
         let s = vec![sess("a", "/w", 10)];
         let p = vec![proc(1, 95, Some("a"), "/w")];
         assert_eq!(matched(&s, &p), vec![("a".into(), 1)]);
+    }
+
+    #[test]
+    fn tells_working_from_waiting() {
+        let rec = |v: serde_json::Value| v.to_string();
+        let prompt =
+            rec(serde_json::json!({"type":"user","message":{"role":"user","content":"fix it"}}));
+        let reply = rec(
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}),
+        );
+        let tool = |name: &str| {
+            rec(serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"text","text":"Running it"},{"type":"tool_use","id":"t1","name":name,"input":{}}]}}))
+        };
+        let result = rec(
+            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+        );
+        let snapshot = rec(serde_json::json!({"type":"file-history-snapshot"}));
+        let interrupted = rec(
+            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+        );
+        let at = |lines: &[&str], quiet: i64| judge(last_event(&lines.join("\n")), quiet);
+        assert_eq!(at(&[&prompt], 60), Activity::Working);
+        assert_eq!(at(&[&prompt, &reply, &snapshot], 60), Activity::Waiting);
+        assert_eq!(
+            at(&[&prompt, &reply], 1),
+            Activity::Working,
+            "may still call a tool"
+        );
+        assert_eq!(at(&[&prompt, &tool("Bash")], 5), Activity::Working);
+        assert_eq!(at(&[&prompt, &tool("Bash")], 120), Activity::Blocked);
+        assert_eq!(
+            at(&[&prompt, &tool("AskUserQuestion")], 1),
+            Activity::Waiting
+        );
+        assert_eq!(
+            at(&[&prompt, &tool("Bash"), &result], 120),
+            Activity::Working
+        );
+        assert_eq!(
+            at(&[&prompt, &tool("Bash"), &interrupted], 60),
+            Activity::Waiting
+        );
     }
 
     #[test]

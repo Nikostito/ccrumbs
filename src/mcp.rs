@@ -61,6 +61,19 @@ fn tools() -> Value {
                 "properties": {"pr": {"type": "string", "description": "42, #42, owner/repo#42 or a PR URL."}},
                 "required": ["pr"]
             }
+        },
+        {
+            "name": "blame",
+            "description": "Which past Claude Code session wrote some lines of a file (git blame, then matched to sessions by the commits they made, the PRs they created, and their edits). Use it to find why code is the way it is, then read_transcript on the session for the reasoning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "Path to the file (absolute, or relative to the current directory)."},
+                    "line": {"type": "integer", "description": "First line (optional; whole file if left out)."},
+                    "end_line": {"type": "integer", "description": "Last line (default: same as line)."}
+                },
+                "required": ["file"]
+            }
         }
     ])
 }
@@ -271,7 +284,7 @@ impl Ctx {
             "read_transcript" => match Self::one(&sessions, &arg("id")) {
                 Err(e) => Err(e),
                 Ok(s) => {
-                    let entries = transcript::load(&s.path);
+                    let entries = transcript::load(&crate::keep::readable(s));
                     let max = args
                         .get("max_chars")
                         .and_then(|v| v.as_u64())
@@ -308,6 +321,20 @@ impl Ctx {
                     Ok(format!("Session {} — {}\n{}", s.id, s.title(), body))
                 }
             },
+            "blame" => {
+                let line = args.get("line").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let end = args
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32);
+                let range = line.map(|a| (a.max(1), end.unwrap_or(a).max(a)));
+                match crate::blame::blame(&sessions, &arg("file"), range) {
+                    Ok((path, chunks)) => {
+                        Ok(crate::blame::report(&sessions, &path, &chunks, &|_, s| s))
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                }
+            }
             "find_pr" => {
                 let hits = prview::lookup(&prs, &arg("pr"));
                 if hits.is_empty() {

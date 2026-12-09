@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Bump when the derived tables change shape; they are rebuilt from transcripts.
 /// `ai` and `prs` hold data that can't be re-derived locally and are kept.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Every column of `sessions` beyond the key, so later versions can add columns to
 /// an existing database with ALTER TABLE instead of rebuilding it.
@@ -46,6 +46,7 @@ const SESSION_COLUMNS: &[(&str, &str)] = &[
     ("tickets_json", "TEXT"),
     ("todos_json", "TEXT"),
     ("days_json", "TEXT"),
+    ("commits_json", "TEXT"),
 ];
 
 pub struct Db {
@@ -87,7 +88,7 @@ impl Db {
                 tokens_in INT, tokens_out INT, model TEXT, entrypoint TEXT, cloud_id TEXT,
                 last_reply TEXT, auto_desc TEXT, mtime INT, size INT, missing INT DEFAULT 0,
                 context_tokens INT DEFAULT 0, compactions INT DEFAULT 0, cost_usd REAL DEFAULT 0,
-                tickets_json TEXT, todos_json TEXT, days_json TEXT
+                tickets_json TEXT, todos_json TEXT, days_json TEXT, commits_json TEXT
             );
             -- Transcript files that hold no session (e.g. only a summary), so they
             -- aren't parsed again on every run.
@@ -119,7 +120,7 @@ impl Db {
         self.ensure_pr_columns()?;
         // The parser learned new fields: read every transcript again on the next index
         // (rows whose transcript is gone keep what they have).
-        if v != 0 && v < 7 {
+        if v != 0 && v < 8 {
             self.conn.execute_batch(
                 "UPDATE sessions SET mtime = -1 WHERE missing = 0; DELETE FROM skipped;",
             )?;
@@ -269,8 +270,8 @@ impl Db {
                  assistant_msgs, custom_title, summary, first_prompt, last_prompt, prompts_json, files_json,
                  commands_run, tests_ran, commits, tokens_in, tokens_out, model, entrypoint, cloud_id,
                  last_reply, auto_desc, mtime, size, missing, context_tokens, compactions, cost_usd, tickets_json,
-                 todos_json, days_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,0,?29,?30,?31,?32,?33,?34)",
+                 todos_json, days_json, commits_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,0,?29,?30,?31,?32,?33,?34,?35)",
             )?;
             let mut ins_p = tx.prepare(
                 "INSERT OR IGNORE INTO session_prs (session_id, repo, number, role, ts, evidence) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -327,7 +328,8 @@ impl Db {
                     s.cost_usd,
                     serde_json::to_string(&s.tickets)?,
                     serde_json::to_string(&s.todos)?,
-                    serde_json::to_string(&s.days)?
+                    serde_json::to_string(&s.days)?,
+                    serde_json::to_string(&s.commit_shas)?
                 ])?;
                 tm[1] += t.elapsed();
                 let t = std::time::Instant::now();
@@ -430,7 +432,7 @@ impl Db {
                     s.custom_title, s.summary, s.first_prompt, s.last_prompt, s.files_json, s.tests_ran, s.commits,
                     s.tokens_in, s.tokens_out, s.model, s.entrypoint, s.cloud_id, s.auto_desc, a.title, a.description, s.missing,
                     s.context_tokens, s.compactions, s.cost_usd, s.tickets_json,
-                    m.pinned, m.hidden, m.note, s.last_reply, s.todos_json, s.days_json
+                    m.pinned, m.hidden, m.note, s.last_reply, s.todos_json, s.days_json, s.commits_json
              FROM sessions s LEFT JOIN ai a ON a.id = s.id LEFT JOIN marks m ON m.id = s.id
              ORDER BY COALESCE(s.ended, s.started) DESC",
         )?;
@@ -475,8 +477,10 @@ impl Db {
                 last_reply: r.get(32)?,
                 todos: json_col(r.get(33)?),
                 days: json_col(r.get(34)?),
+                commit_shas: json_col(r.get(35)?),
                 live: None,
                 needs: vec![],
+                kept: false,
             }
             .with_ticket_candidates(r.get::<_, Option<String>>(28)?))
         })?;
@@ -502,6 +506,9 @@ impl Db {
         }
         let mut sessions: Vec<SessionRow> = out.into_iter().map(|(s, _)| s).collect();
         crate::needs::annotate(&mut sessions, &self.load_prs()?);
+        for s in sessions.iter_mut().filter(|s| s.missing) {
+            s.kept = crate::keep::kept_of(s).is_file();
+        }
         Ok(sessions)
     }
 

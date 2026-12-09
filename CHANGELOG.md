@@ -32,7 +32,33 @@ All notable changes are listed here. The format follows
   `Alt-d` the next one, Cmd-Backspace and `^u` delete to the start. The note
   prompt and the viewer's `/` find work the same way.
 
+- **Waiting for you.** Open sessions where Claude finished its turn, asks a
+  question or shows a plan (◆), or has had a tool call pending for 30 s,
+  usually a permission prompt (◇), are listed first with how long they've
+  been idle. `is:waiting` filters to them.
+- `ccrumbs watch`: a line and a desktop notification when an open session
+  starts waiting for you, or one of your PRs starts needing you.
+- `ccrumbs fix [id | #PR]` and **Alt-Enter** / `^x r`: resume a session with a
+  first message that says what its PR needs (failing CI, a conflict, review
+  feedback) and how to look into it. `ccrumbs resume -m "…"` resumes with any
+  message.
+- `ccrumbs handoff <id>` and `^x f`: a fresh session in the same directory,
+  started with a brief of where the old one left off (asks, to-dos, files,
+  PRs, tickets, last reply, PR news, transcript path).
+- `ccrumbs blame <file[:line[-end]]>` and the MCP `blame` tool: which session
+  wrote those lines, from the commits each session made, the PRs it created,
+  and its edits.
+- **Projects view** (Tab): projects under the folder you started in first.
+  Enter shows or hides a project in the other views, Alt-Enter shows only
+  it, Esc shows all again, and `^x j` limits to the selection's project. The
+  choice is remembered per starting folder.
+- **Kept transcripts**: ccrumbs keeps a hard link (or copy) of every
+  transcript, so the ones Claude Code's cleanup deletes can still be read,
+  exported and resumed (it's put back first). `"keep_transcripts": false`
+  turns it off; `ccrumbs config` shows what's kept.
+
 ### Changed
+- The index is rebuilt once, to record the commits each session made.
 - Because macOS terminals send `^a` / `^e` for Cmd-← / Cmd-→ and `Alt-b` /
   `Alt-f` for Option-← / Option-→, those keys now edit the search:
   - the actions menu moved from `^a` to `^x` (`F2` still works),
