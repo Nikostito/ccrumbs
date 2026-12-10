@@ -148,7 +148,7 @@ const MENU: &[(char, Action, &str)] = &[
     ('d', Action::Describe, "describe with Claude"),
     ('o', Action::NewTab, "resume in a new terminal tab"),
     ('y', Action::CopyCmd, "copy the resume command"),
-    ('c', Action::CopyId, "copy the session id"),
+    ('c', Action::CopyId, "copy the session id (^y)"),
 ];
 
 /// Full-screen conversation reader.
@@ -1320,7 +1320,7 @@ fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step
             if let Some(s) = app.target() {
                 app.status = match launch::open_tab(s) {
                     Ok(m) => m,
-                    Err(e) => format!("{e} — use ctrl-y to copy the command"),
+                    Err(e) => format!("{e} — use ^x y to copy the command"),
                 };
             }
         }
@@ -1328,14 +1328,17 @@ fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step
             if let Some(s) = app.target() {
                 let cmd = launch::resume_command(s);
                 launch::copy(&cmd);
-                app.status = format!("Copied: {cmd}");
+                app.status = format!("Copied: {cmd}   (^y copies the session id)");
             }
         }
         Action::Resume => {}
         Action::CopyId => {
             if let Some(s) = app.target() {
                 launch::copy(&s.id);
-                app.status = format!("Copied: {}", s.id);
+                app.status = format!(
+                    "Copied the session id {}   (^x y copies the resume command)",
+                    s.id
+                );
             }
         }
         Action::ResumeWith => {
@@ -1702,7 +1705,7 @@ fn on_key(
         (KeyCode::Char('s'), true) => Some(Action::Pin),
         (KeyCode::Char('d'), true) => Some(Action::Describe),
         (KeyCode::Char('o'), true) => Some(Action::NewTab),
-        (KeyCode::Char('y'), true) => Some(Action::CopyCmd),
+        (KeyCode::Char('y'), true) => Some(Action::CopyId),
         _ => None,
     };
     if let Some(a) = action {

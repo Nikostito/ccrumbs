@@ -296,7 +296,7 @@ pub fn open_tab(s: &SessionRow) -> Result<String> {
                 "{wait_keys}tell application \"System Events\"\nkeystroke \"t\" using command down\ndelay 0.4\nkeystroke \"{esc}\"\nkey code 36\nend tell"
             ),
             _ => bail!(
-                "can't open a tab in this terminal{}; use ^y to copy the command",
+                "can't open a tab in this terminal{}; use ^x y to copy the command",
                 if term.is_empty() {
                     String::new()
                 } else {
@@ -313,7 +313,7 @@ pub fn open_tab(s: &SessionRow) -> Result<String> {
                 || err.contains("assistive")
             {
                 bail!(
-                    "macOS blocked it: allow your terminal under System Settings → Privacy & Security → Accessibility (and Automation), or use ^y to copy the command"
+                    "macOS blocked it: allow your terminal under System Settings → Privacy & Security → Accessibility (and Automation), or use ^x y to copy the command"
                 );
             }
             bail!("osascript failed: {}", err.trim());
@@ -406,7 +406,7 @@ pub fn open_tab(s: &SessionRow) -> Result<String> {
         return Ok(m);
     }
     bail!(
-        "this terminal has no way to open a tab from outside; use ^y to copy the command (tabs work in tmux, zellij, WezTerm, kitty, iTerm2, Terminal, Ghostty, Warp, GNOME Terminal, Konsole, Windows Terminal)"
+        "this terminal has no way to open a tab from outside; use ^x y to copy the command (tabs work in tmux, zellij, WezTerm, kitty, iTerm2, Terminal, Ghostty, Warp, GNOME Terminal, Konsole, Windows Terminal)"
     )
 }
 

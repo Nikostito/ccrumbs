@@ -170,7 +170,7 @@ pub fn blame(
     file: &str,
     range: Option<(u32, u32)>,
 ) -> Result<(PathBuf, Vec<Chunk>)> {
-    let path = std::fs::canonicalize(file).with_context(|| format!("can't find {file}"))?;
+    let path = crate::text::canonical(file).with_context(|| format!("can't find {file}"))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let root = PathBuf::from(
         git(dir, &["rev-parse", "--show-toplevel"])
@@ -178,7 +178,7 @@ pub fn blame(
             .trim(),
     );
     let rel = path
-        .strip_prefix(std::fs::canonicalize(&root).unwrap_or(root.clone()))
+        .strip_prefix(crate::text::canonical(&root).unwrap_or(root.clone()))
         .unwrap_or(&path)
         .to_string_lossy()
         .replace('\\', "/");

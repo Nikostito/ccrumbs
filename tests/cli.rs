@@ -453,7 +453,14 @@ fn blame_finds_the_session_that_wrote_a_line() {
     let e = Env::new("blame");
     let repo = e.root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    // Resolved like ccrumbs does (macOS /tmp is a symlink), minus Windows' `\\?\`.
     let repo = std::fs::canonicalize(&repo).unwrap();
+    let repo = PathBuf::from(
+        repo.to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or_else(|| repo.to_string_lossy().into_owned()),
+    );
     let git = |args: &[&str]| {
         let o = Command::new("git")
             .args(["-c", "user.name=Dev", "-c", "user.email=dev@example.com"])

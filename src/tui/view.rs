@@ -465,6 +465,10 @@ pub(super) fn session_card(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(rest.to_string(), dim()),
         state,
     ]));
+    lines.push(Line::from(vec![
+        Span::styled(s.id.clone(), Style::new().fg(th::faint())),
+        Span::styled("  ^y copies it", Style::new().fg(th::faint())),
+    ]));
     lines.push(Line::raw(""));
 
     let half = (w / 2).clamp(30, 44);
@@ -1482,6 +1486,7 @@ pub(super) fn footer(f: &mut Frame, app: &App, bottom: Rect) {
             _ => k("enter", "its sessions"),
         }
         k("^v", "read");
+        k("^y", "copy id");
         k("^b", "PRs");
         k("^k", "tickets");
         k("^l", "editor");
@@ -1514,7 +1519,7 @@ pub(super) fn help(f: &mut Frame, area: Rect) {
         k("^v", "read the conversation"),
         k("^b  ^k", "all its PRs · all its tickets (enter opens)"),
         k("^l", "open in your editor (^x i: change editor)"),
-        k("^o  ^y", "resume in a new tab · copy the command"),
+        k("^o  ^y", "resume in a new tab · copy the session id"),
         k("^s", "pin / unpin"),
         k("^x  F2", "all actions (note, hide, export, describe…)"),
         k("^x f  ^x j", "hand-off brief · show only its project"),

@@ -154,10 +154,8 @@ pub fn orphan_bytes(sessions: &[SessionRow]) -> u64 {
 
 /// Claude Code's `cleanupPeriodDays` from `~/.claude/settings.json` (30 when unset).
 pub fn claude_cleanup_days() -> u64 {
-    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
-    base.and_then(|b| fs::read_to_string(b.join("settings.json")).ok())
+    fs::read_to_string(crate::config::claude_dir().join("settings.json"))
+        .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v.get("cleanupPeriodDays").and_then(|d| d.as_u64()))
         .unwrap_or(30)

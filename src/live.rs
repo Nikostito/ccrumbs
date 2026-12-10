@@ -1,9 +1,12 @@
 //! Sessions that are open right now: running `claude` processes, matched to
 //! sessions, and switching to the terminal they run in.
 //!
-//! A process started with `--resume <id>` is matched exactly. Otherwise it is
-//! matched by its working directory to the session there whose transcript it has
-//! been writing since it started. Unix only (`ps`, `/proc` or `lsof`).
+//! Claude Code writes `~/.claude/sessions/<pid>.json` with the session each
+//! process has open, which is exact (it follows `/clear` and `/resume`). For
+//! versions that don't, a process started with `--resume <id>` is matched by
+//! that id, or else by its working directory to the session there whose
+//! transcript it has been writing since it started. Unix only (`ps`, `/proc` or
+//! `lsof`).
 
 use crate::model::SessionRow;
 use anyhow::{Result, bail};
@@ -339,6 +342,47 @@ struct Running {
     /// inside Claude switches session without changing the command line.
     resumed: Option<String>,
     dir: Option<String>,
+    /// The session Claude Code says it has open (`sessions/<pid>.json`).
+    open: Option<String>,
+}
+
+/// The session each process has open, from Claude Code's `sessions/<pid>.json`.
+/// A file is used only if it was written by the process now running with that pid
+/// (it started within a few minutes of `startedAt`), not by an earlier one.
+fn session_files(
+    procs: &[Proc],
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::collections::HashMap<u32, String> {
+    let dir = crate::config::claude_dir().join("sessions");
+    let mut out = std::collections::HashMap::new();
+    for p in procs {
+        let Ok(text) = std::fs::read_to_string(dir.join(format!("{}.json", p.pid))) else {
+            continue;
+        };
+        if let Some(id) = open_session(&text, p.pid, now - chrono::Duration::seconds(p.age)) {
+            out.insert(p.pid, id);
+        }
+    }
+    out
+}
+
+fn open_session(text: &str, pid: u32, started: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    if v.get("pid").and_then(|x| x.as_u64()) != Some(pid as u64) {
+        return None;
+    }
+    let at = v
+        .get("startedAt")
+        .and_then(|x| x.as_i64())
+        .and_then(chrono::DateTime::from_timestamp_millis)?;
+    let off = (at - started).num_seconds();
+    if !(-10..=300).contains(&off) {
+        return None;
+    }
+    v.get("sessionId")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Which session each running `claude` has open: `(session index, process index,
@@ -359,12 +403,31 @@ fn assign(
     let mut done: HashSet<usize> = HashSet::new();
     let by_id = |id: &str| sessions.iter().position(|(sid, _, _)| sid == id);
 
-    let mut dirs: Vec<&str> = procs.iter().filter_map(|p| p.dir.as_deref()).collect();
+    // 0. What Claude Code says each process has open. A session ccrumbs hasn't
+    //    seen yet (a new one, nothing typed) leaves the process with no match,
+    //    instead of guessing an older session in its directory.
+    for (k, p) in procs.iter().enumerate() {
+        if let Some(id) = &p.open {
+            if let Some(i) = by_id(id)
+                && taken.insert(i)
+            {
+                out.push((i, k, true));
+            }
+            done.insert(k);
+        }
+    }
+
+    let mut dirs: Vec<&str> = procs
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| !done.contains(k))
+        .filter_map(|(_, p)| p.dir.as_deref())
+        .collect();
     dirs.sort();
     dirs.dedup();
     for dir in dirs {
         let mut here: Vec<usize> = (0..procs.len())
-            .filter(|&k| procs[k].dir.as_deref() == Some(dir))
+            .filter(|&k| !done.contains(&k) && procs[k].dir.as_deref() == Some(dir))
             .collect();
         let Some(earliest) = here.iter().map(|&k| started(&procs[k])).min() else {
             continue;
@@ -373,7 +436,9 @@ fn assign(
         let current: Vec<usize> = sessions
             .iter()
             .enumerate()
-            .filter(|(_, (_, d, last))| d == dir && last.is_some_and(|t| t >= earliest))
+            .filter(|(i, (_, d, last))| {
+                !taken.contains(i) && d == dir && last.is_some_and(|t| t >= earliest)
+            })
             .map(|(i, _)| i)
             .take(here.len())
             .collect();
@@ -432,6 +497,8 @@ pub fn annotate(sessions: &mut [SessionRow]) {
         return;
     }
     let dirs = cwds(&procs.iter().map(|p| p.pid).collect::<Vec<_>>());
+    let now = chrono::Utc::now();
+    let open = session_files(&procs, now);
     let running: Vec<Running> = procs
         .iter()
         .map(|p| Running {
@@ -440,6 +507,7 @@ pub fn annotate(sessions: &mut [SessionRow]) {
             age: p.age,
             resumed: resumed_id(&p.args),
             dir: dirs.get(&p.pid).map(|d| crate::text::norm_path(d)),
+            open: open.get(&p.pid).cloned(),
         })
         .collect();
     let view: Vec<(String, String, Option<chrono::DateTime<chrono::Utc>>)> = sessions
@@ -456,7 +524,7 @@ pub fn annotate(sessions: &mut [SessionRow]) {
             )
         })
         .collect();
-    for (i, k, exact) in assign(&view, &running, chrono::Utc::now()) {
+    for (i, k, exact) in assign(&view, &running, now) {
         let (activity, since) = activity(&sessions[i].path);
         sessions[i].live = Some(Live {
             pid: running[k].pid,
@@ -615,6 +683,7 @@ mod tests {
             age: (100 - started_min) * 60,
             resumed: resumed.map(str::to_string),
             dir: Some(dir.into()),
+            open: None,
         }
     }
 
@@ -652,6 +721,52 @@ mod tests {
         let s = vec![sess("a", "/w", 70)];
         let p = vec![proc(1, 80, None, "/w")];
         assert!(matched(&s, &p).is_empty());
+    }
+
+    #[test]
+    fn a_new_session_in_the_same_tab_is_not_the_old_one() {
+        // a was just closed; a new claude in the same directory (and terminal) has
+        // a session open that has no transcript yet. Without Claude Code's session
+        // file, the guess would hand it a (written in the last seconds).
+        let s = vec![sess("a", "/w", 100)];
+        let mut fresh = proc(1, 100, None, "/w");
+        assert_eq!(
+            matched(&s, std::slice::from_ref(&fresh)),
+            vec![("a".into(), 1)]
+        );
+        fresh.open = Some("new".into());
+        assert!(matched(&s, &[fresh]).is_empty());
+        // After /clear the file follows the new session, not the command line.
+        let s = vec![sess("b", "/w", 99), sess("a", "/w", 98)];
+        let mut p = proc(2, 50, Some("a"), "/w");
+        p.open = Some("b".into());
+        assert_eq!(matched(&s, &[p]), vec![("b".into(), 2)]);
+        // A process with a file and one without, in one directory.
+        let mut known = proc(3, 50, None, "/w");
+        known.open = Some("a".into());
+        let other = proc(4, 90, None, "/w");
+        assert_eq!(
+            matched(&s, &[known, other]),
+            vec![("a".into(), 3), ("b".into(), 4)]
+        );
+    }
+
+    #[test]
+    fn reads_claude_codes_session_file() {
+        let started = chrono::DateTime::from_timestamp(1_796_913_687, 0).unwrap();
+        let file = r#"{"pid":368,"sessionId":"34e5122c-cb66","cwd":"/w","startedAt":1796913687630,"status":"busy"}"#;
+        assert_eq!(
+            open_session(file, 368, started).as_deref(),
+            Some("34e5122c-cb66")
+        );
+        assert_eq!(open_session(file, 369, started), None, "another pid's file");
+        let later = started + chrono::Duration::hours(2);
+        assert_eq!(
+            open_session(file, 368, later),
+            None,
+            "left by an earlier process with this pid"
+        );
+        assert_eq!(open_session("not json", 368, started), None);
     }
 
     #[test]

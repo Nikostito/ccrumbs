@@ -270,6 +270,27 @@ pub fn file_name(path: &str) -> &str {
 
 /// For comparing paths: forward slashes, no trailing slash, and case-folded on
 /// Windows (where `C:\Proj` and `c:/proj` are the same directory).
+/// `fs::canonicalize`, without the `\\?\` prefix it adds on Windows: those
+/// "verbatim" paths don't take `/` and don't match the paths in transcripts.
+pub fn canonical(p: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    let full = std::fs::canonicalize(p)?;
+    Ok(std::path::PathBuf::from(strip_verbatim(
+        &full.to_string_lossy(),
+    )))
+}
+
+fn strip_verbatim(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 pub fn norm_path(p: &str) -> String {
     let s = p.replace('\\', "/");
     let s = s.trim_end_matches('/').to_string();
@@ -278,6 +299,19 @@ pub fn norm_path(p: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::strip_verbatim;
+
+    #[test]
+    fn drops_windows_verbatim_prefixes() {
+        assert_eq!(strip_verbatim(r"\\?\C:\Users\me\repo"), r"C:\Users\me\repo");
+        assert_eq!(
+            strip_verbatim(r"\\?\UNC\server\share\x"),
+            r"\\server\share\x"
+        );
+        assert_eq!(strip_verbatim("/tmp/repo"), "/tmp/repo");
+        assert_eq!(strip_verbatim(r"\\?\GLOBALROOT\x"), r"\\?\GLOBALROOT\x");
+    }
+
     use super::*;
 
     #[test]

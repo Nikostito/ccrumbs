@@ -127,7 +127,7 @@ Press `?` (with an empty search) for every key and filter:
 | `^b` / `^k` | open the PR / the Jira or Linear ticket in your browser. When there are several, they're all listed: pick one with ↑↓ or 1-9, Enter opens it, `y` copies its link |
 | `^l` | open the project in your editor (asks which one the first time) |
 | `^o` | resume in a new tab of your terminal |
-| `^y` | copy `cd … && claude --resume …` |
+| `^y` | copy the session id (also on the card); `^x y` copies `cd … && claude --resume …` |
 | `^s` | pin / unpin |
 | `^x` or `F2` | all actions: note, hide, export, describe with Claude, copy id, choose editor… `^x f` starts a fresh session with a [hand-off brief](#fix-and-hand-off), `^x j` shows only the selection's project |
 | `^g` | toggle "sessions from here first" |
@@ -287,9 +287,13 @@ right away and lists them; `is:needs` filters to them.
 
 Resuming a session that's still running in another terminal starts a second
 copy writing to the same transcript. ccrumbs finds running `claude`
-processes, works out which session each one is writing to (the newest one in
-its directory since it started; a `--resume <id>` only counts while that
-session is still the one being written), and marks them **Open now**. The
+processes and works out which session each one has open, and marks them
+**Open now**. Claude Code records that in `~/.claude/sessions/<pid>.json`, so
+it's exact, also after `/clear` or `/resume`, and a new session nothing has
+been typed in yet isn't mistaken for the last one in its directory. With older
+Claude Code versions ccrumbs guesses instead: the newest session written in
+the process's directory since it started (a `--resume <id>` only counts while
+that session is still the one being written). The
 picker re-checks every few seconds and again before switching. **Enter** or
 `^o` on one switches to where it runs:
 
@@ -447,7 +451,7 @@ Ghostty, Warp, GNOME Terminal, Konsole, xfce4-terminal and Windows Terminal.
 - **Terminal.app, Ghostty and Warp:** ccrumbs presses ⌘T for you, so macOS
   asks once to allow your terminal under *Privacy & Security →
   Accessibility*.
-- **Anywhere else**, `^y` copies the command instead.
+- **Anywhere else**, `^x y` copies the command instead.
 
 ## Reading, notes, export
 

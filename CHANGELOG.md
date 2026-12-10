@@ -8,7 +8,18 @@ All notable changes are listed here. The format follows
 
 ## [0.5.0] - 2026-12-10
 
+### Fixed
+- After closing a session and starting a new `claude` in the same terminal,
+  the old session showed as **Open now** and Enter switched to the new one.
+  ccrumbs now reads which session each `claude` has open from Claude Code's
+  own `~/.claude/sessions/<pid>.json` (exact, also after `/clear`), and only
+  guesses from the directory when that file isn't there.
+- `ccrumbs blame` on Windows: paths are no longer turned into `\\?\C:\…`
+  form, which didn't match the paths in transcripts.
+
 ### Added
+- `^y` copies the session id, which the card now shows under the title.
+  Copying the resume command moved to `^x y`.
 - **Waiting for you.** Open sessions where Claude finished its turn, asks a
   question or shows a plan (◆), or has had a tool call pending for 30 s,
   usually a permission prompt (◇), are listed first with how long they've
