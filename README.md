@@ -22,6 +22,20 @@ files. ccrumbs indexes them locally and gives you:
   conflict, a new review or comment, or an approval, at the top of the list.
 - **Already open?** Sessions running in another terminal are marked, and
   **Enter** switches to that terminal instead of starting a second copy.
+- **Waiting for you**: open sessions where Claude has finished or needs your
+  OK go to the top, and `ccrumbs watch` sends a desktop notification when one
+  starts waiting.
+- **Back to work in one step**: `ccrumbs fix` resumes a session with a prompt
+  that says what its PR needs (failing CI, a conflict, review feedback), and
+  `ccrumbs handoff` starts a fresh session with a brief of where a full one
+  left off.
+- **Blame for sessions**: `ccrumbs blame src/app.rs:42` names the session
+  that wrote those lines, so you can read why.
+- **Projects**: pick which of the projects under the current folder the lists
+  show.
+- **Nothing gets lost**: ccrumbs keeps a copy of transcripts that Claude
+  Code's cleanup deletes after 30 days, so old sessions can still be read and
+  resumed.
 - **A work log** for stand-ups and timesheets: `ccrumbs log`, or one day
   with `ccrumbs log --on tuesday`.
 - **Which PRs came from Claude sessions, and who did what**, e.g. *"Created by
@@ -73,7 +87,9 @@ yet. After that, every launch only re-reads sessions that changed.
 
 ## The picker
 
-The left side is a short list grouped as **Pinned**, **Needs you** (its PR
+The left side is a short list grouped as **Waiting for you** (open, and
+Claude is done or needs your OK; see [below](#waiting-for-you)),
+**Pinned**, **Needs you** (its PR
 has news, see [below](#what-needs-you)), **Open now** (running in another
 terminal), **Here** (the repo and branch you started in), **Today**,
 **Yesterday**, **This week** and older. The right side is a card for the
@@ -88,7 +104,8 @@ selected session:
 - **Same task:** other sessions in the same task.
 - **Files edited.**
 
-Press **Tab** to switch between **Sessions**, **Tasks** and **PRs**:
+Press **Tab** to switch between **Sessions**, **Tasks**, **PRs** and
+[**Projects**](#projects):
 
 | Tasks | PRs |
 |---|---|
@@ -104,14 +121,15 @@ Press `?` (with an empty search) for every key and filter:
 |---|---|
 | typing | search titles, projects, branches, PR numbers, tickets, descriptions and prompts |
 | **Enter** | resume the session, or switch to it if it's already open (in Tasks / PRs: list that task's or PR's sessions) |
-| **Tab** / **Shift-Tab** | Sessions → Tasks → PRs |
+| **Alt-Enter** | resume with a message you type; when its PR needs you, it starts as a prompt to fix that (`^x r`) |
+| **Tab** / **Shift-Tab** | Sessions → Tasks → PRs → Projects |
 | `^v` | read the whole conversation (`/` find, `n`/`N` next/previous, `o` tool output, Enter to resume) |
 | `^b` / `^k` | open the PR / the Jira or Linear ticket in your browser. When there are several, they're all listed: pick one with ↑↓ or 1-9, Enter opens it, `y` copies its link |
 | `^l` | open the project in your editor (asks which one the first time) |
 | `^o` | resume in a new tab of your terminal |
-| `^y` | copy `cd … && claude --resume …` |
+| `^y` | copy the session id (also on the card); `^x y` copies `cd … && claude --resume …` |
 | `^s` | pin / unpin |
-| `^x` or `F2` | all actions: note, hide, export, describe with Claude, copy id, choose editor… |
+| `^x` or `F2` | all actions: note, hide, export, describe with Claude, copy id, choose editor… `^x f` starts a fresh session with a [hand-off brief](#fix-and-hand-off), `^x j` shows only the selection's project |
 | `^g` | toggle "sessions from here first" |
 | `^t` | hide one-off quick sessions (one prompt, no edits, no PRs) |
 | `^f` | full-text search over every prompt, reply and shell command |
@@ -119,7 +137,7 @@ Press `?` (with an empty search) for every key and filter:
 | `^r` | re-index |
 | `Shift-↑` / `Shift-↓` | scroll the card (also `←` / `→` while the search is empty) |
 | `?` or `F1` | keys and filters |
-| `Esc` | clear the search, or quit |
+| `Esc` | clear the search; with an empty search, show every project again (when some are chosen), or quit |
 
 **Alt works like Ctrl** (`Alt-v` = `^v`). Use it when tmux, zellij or your
 editor's terminal takes a Ctrl shortcut for itself. The exceptions are
@@ -146,6 +164,23 @@ the top / bottom of the list.
 
 ![The actions menu](https://raw.githubusercontent.com/nikostito/ccrumbs/main/docs/actions.png)
 
+### Projects
+
+The **Projects** view lists every project you've run Claude Code in, the ones
+under the folder you started ccrumbs from first. A project is a git
+repository (sessions started in its subfolders count too), or a plain folder.
+Say you're in `~/Documents` with `project_1` … `project_4` in it:
+
+- **Enter** on `project_2` shows only its sessions, tasks and PRs in the other
+  views. **Enter** on `project_3` adds it; **Enter** again takes it out.
+- **Alt-Enter** shows only that project; again shows every project.
+- **Esc** (with an empty search) shows every project again.
+- `^x j` in any view shows only the selected session's project.
+
+The header shows which projects are chosen (`▣ project_2`, `▣ 2 projects`).
+ccrumbs remembers the choice for the folder you started it from, so
+`~/Documents` and `~/work` keep their own.
+
 ### Search filters
 
 Filters can be combined with each other and with plain words, in the picker,
@@ -160,7 +195,7 @@ Filters can be combined with each other and with plain words, in the picker,
 | `@today` `@yesterday` `@week` `@month` `@3d` `@2w` `@12h` | last active in that window |
 | `has:pr` · `has:note` · `is:pinned` · `is:hidden` | sessions with PR work · a note · pinned · hidden |
 | `ctx:>80` · `ctx:<30` | how full the context window was at the end |
-| `is:open` · `is:needs` | open right now in another terminal · its PR needs you |
+| `is:open` · `is:waiting` · `is:needs` | open right now in another terminal · open and waiting for you · its PR needs you |
 | `on:tuesday` `on:yesterday` `on:2026-11-17` `on:last-friday` | active on that day |
 
 ![Filtering by an edited file](https://raw.githubusercontent.com/nikostito/ccrumbs/main/docs/filters.png)
@@ -183,7 +218,11 @@ Filters can be combined with each other and with plain words, in the picker,
 | `ccrumbs view <id> [--outputs]` | print the conversation |
 | `ccrumbs export <id> [-o file.md \| -o -] [--force]` | the session as Markdown: summary, PRs, tickets, files, conversation |
 | `ccrumbs open <id \| #PR \| ABC-123> [--pr\|--ticket\|--cloud] [--print]` | open the session's PR, ticket or claude.ai page |
-| `ccrumbs resume <id> [--tab \| --print] [--again]` | resume here, in a new tab, or print the command; `--again` opens it even if it's already open |
+| `ccrumbs resume <id> [-m "text"] [--tab \| --print] [--again]` | resume here, in a new tab, or print the command; `-m` sends a first message; `--again` opens it even if it's already open |
+| `ccrumbs fix [<id> \| #PR] [--show \| --print]` | resume the session whose PR needs you with a prompt to fix it (default: the only one that needs you) |
+| `ccrumbs handoff <id> [--show \| --print]` | start a fresh session in its directory with a brief of where it left off |
+| `ccrumbs watch [--interval 5] [--no-prs] [--no-notify] [--bell]` | notify you when an open session starts waiting for you, or a PR starts needing you |
+| `ccrumbs blame <file[:line[-end]]>` | which session wrote those lines |
 | `ccrumbs pin` / `unpin` / `hide` / `unhide <id>` | your own marks |
 | `ccrumbs note <id> [text]` | set a note (no text clears it); notes are searchable |
 | `ccrumbs edit <id>` | open the session's project in your editor |
@@ -248,9 +287,13 @@ right away and lists them; `is:needs` filters to them.
 
 Resuming a session that's still running in another terminal starts a second
 copy writing to the same transcript. ccrumbs finds running `claude`
-processes, works out which session each one is writing to (the newest one in
-its directory since it started; a `--resume <id>` only counts while that
-session is still the one being written), and marks them **Open now**. The
+processes and works out which session each one has open, and marks them
+**Open now**. Claude Code records that in `~/.claude/sessions/<pid>.json`, so
+it's exact, also after `/clear` or `/resume`, and a new session nothing has
+been typed in yet isn't mistaken for the last one in its directory. With older
+Claude Code versions ccrumbs guesses instead: the newest session written in
+the process's directory since it started (a `--resume <id>` only counts while
+that session is still the one being written). The
 picker re-checks every few seconds and again before switching. **Enter** or
 `^o` on one switches to where it runs:
 
@@ -261,6 +304,81 @@ picker re-checks every few seconds and again before switching. **Enter** or
 Anywhere else, ccrumbs says which terminal it's in; press **Enter** again to
 open a second copy anyway. `ccrumbs resume` and `ccrumbs go` behave the
 same, with `--again` to skip the check.
+
+## Waiting for you
+
+For each open session, ccrumbs reads the end of its transcript to tell what
+Claude is doing:
+
+- **◆ waiting for you:** its turn ended (it answered and stopped), or it's
+  asking you a question or showing a plan to approve;
+- **◇ may need your OK:** a tool call has been pending for 30 seconds or
+  more, usually a permission prompt;
+- **► working:** anything else.
+
+Waiting sessions are listed first under **Waiting for you**, with how long
+they've been idle; `is:waiting` filters to them. **Enter** switches to the
+terminal it's in.
+
+`ccrumbs watch` keeps an eye on them for you. It prints a line, and sends a
+desktop notification (macOS `osascript`, Linux `notify-send`), when an open
+session starts waiting, and, checking GitHub every 10 minutes, when one of
+your PRs starts needing you:
+
+```text
+$ ccrumbs watch
+Watching 3 open sessions (1 waiting for you). Ctrl-C stops.
+14:02  Claude is waiting for you: Add rate limiting · api   ccrumbs go a1b2c3d4
+14:20  A PR needs you: CI failing on #88 · Add rate limiting   ccrumbs fix a1b2c3d4
+```
+
+## Fix and hand-off
+
+**`ccrumbs fix`** (or **Alt-Enter** on a session under **Needs you**)
+resumes the session with a first message that says what its PR needs and how
+to look into it:
+
+- *CI is failing:* look at the failed checks (`gh pr checks`, `gh run view
+  --log-failed`), fix, push;
+- *merge conflict:* bring the branch up to date, resolve, push;
+- *changes requested or new feedback:* read the review comments, address
+  each one, push and reply;
+- *approved and green:* say so, and don't merge without you.
+
+With no argument it picks the one session that needs you. `--show` prints the
+prompt, `--print` the command. If the session is already open, the message is
+copied to the clipboard and ccrumbs switches to it.
+
+**`ccrumbs handoff <id>`** (or `^x f`) is for a session whose context is
+nearly full. It starts a **new** session in the same directory with a brief:
+the original and the latest ask, what happened, your note, Claude's open
+to-dos, files edited, PRs and tickets, the end of its last reply, any PR news,
+and where the old transcript is, so Claude can search it for details.
+
+## Blame
+
+```text
+$ ccrumbs blame src/ratelimit.rs:40-48
+~/work/api/src/ratelimit.rs:40-48  8c1f2e3a  2026-11-02  Dev  Share the bucket across workers (#88)
+  a1b2c3d4  Add per-key rate limiting  (created PR #88, which this commit merged, 5d)
+```
+
+ccrumbs runs `git blame` and matches each commit to a session by, in order:
+the session that ran `git commit` for it, a claude.ai session link in the
+commit message, the session that created the PR a squash or merge commit
+came from, and a session that edited the file around the time of the commit.
+Lines not committed yet are matched by finding them in what the sessions
+wrote. Claude can ask the same through the MCP `blame` tool.
+
+## Kept transcripts
+
+Claude Code deletes transcripts older than `cleanupPeriodDays` (30 by
+default). ccrumbs keeps a copy of each one in `~/.ccrumbs/transcripts`: a
+hard link where it can (no extra disk space while the original exists),
+otherwise a copy. When Claude Code deletes one, the session stays readable
+(`^v`, `view`, `export`), and resuming it puts the transcript back first so
+`claude --resume` finds it. `ccrumbs config` shows how many deleted
+transcripts it has kept, and the space they take. Turn it off with `"keep_transcripts": false`.
 
 ## Work log
 
@@ -333,7 +451,7 @@ Ghostty, Warp, GNOME Terminal, Konsole, xfce4-terminal and Windows Terminal.
 - **Terminal.app, Ghostty and Warp:** ccrumbs presses ⌘T for you, so macOS
   asks once to allow your terminal under *Privacy & Security →
   Accessibility*.
-- **Anywhere else**, `^y` copies the command instead.
+- **Anywhere else**, `^x y` copies the command instead.
 
 ## Reading, notes, export
 
@@ -377,7 +495,7 @@ it grows noticeably.
 claude mcp add ccrumbs -- ccrumbs mcp
 ```
 
-Claude gets four tools that read your local index:
+Claude gets five tools that read your local index:
 
 | Tool | Returns |
 |---|---|
@@ -385,9 +503,11 @@ Claude gets four tools that read your local index:
 | `get_session` | description, prompts, files, PRs (and who else created or reviewed them), notes, last reply, resume command |
 | `read_transcript` | the conversation; with `query`, only the passages that mention it |
 | `find_pr` | which sessions created, reviewed or worked on a PR |
+| `blame` | which session wrote some lines of a file |
 
 Then ask things like *"find the session where we added rate limiting and tell
-me how the bucket was shared"* or *"who reviewed PR 88?"*.
+me how the bucket was shared"*, *"who reviewed PR 88?"* or *"why is this
+function written like this?"*.
 
 ## Shell integration
 
@@ -417,7 +537,8 @@ is optional):
   "editor": "cursor",
   "tickets": { "ABC": "https://yourcompany.atlassian.net/browse/{key}" },
   "context_windows": {},
-  "refresh_prs": true
+  "refresh_prs": true,
+  "keep_transcripts": true
 }
 ```
 
@@ -430,6 +551,7 @@ is optional):
 | `editor` | set when you choose one; any shell command, with the project folder added at the end |
 | `tickets` | ticket prefix → URL with `{key}`; `"*"` applies to every prefix |
 | `refresh_prs` | check your open PRs' CI, reviews and conflicts in the background when the picker opens (needs `gh`; default `true`) |
+| `keep_transcripts` | keep a copy of transcripts so Claude Code's cleanup doesn't lose them (default `true`) |
 | `context_windows` | override the context size used for the context %, by model id fragment, e.g. `{"sonnet-4-5": 1000000}` (built in: 1M for current models, 200k for older ones) |
 
 If the file doesn't parse, ccrumbs says so and won't overwrite it.
@@ -447,7 +569,9 @@ If the file doesn't parse, ccrumbs says so and won't overwrite it.
 ## Privacy
 
 ccrumbs reads Claude Code's transcripts and writes only to `~/.ccrumbs`
-(`index.db`, `config.json`, and `exports/` when you export from the picker).
+(`index.db`, `config.json`, `projects.json`, the kept `transcripts/`, and
+`exports/` when you export from the picker), and back into Claude Code's
+projects folder when it restores a deleted transcript you resume.
 It sends no telemetry. Data leaves your machine only when you use one of
 these features:
 
@@ -458,6 +582,8 @@ these features:
 - **`needs`, and the picker's PR check:** call GitHub through your `gh` login
   to read the status of open PRs your sessions created or worked on. Turn the
   picker's check off with `"refresh_prs": false`.
+- **`watch`:** the PR check above, every 10 minutes (`--no-prs` turns it
+  off).
 - **`open`, `^b`, `^k`:** open URLs in your browser.
 - **`mcp`:** answers the Claude Code session it's attached to; that session's
   data handling applies to what Claude reads.
@@ -485,8 +611,12 @@ cores with a warm disk cache:
   which transcript a `claude` process writes to, so a new session shows up
   after its first message, and right after `/clear` the previous session still
   shows as open until you type.
-- **Sessions deleted by Claude Code's cleanup** stay searchable (marked
-  *transcript deleted*), but can't be resumed or read in full.
+- **Sessions deleted by Claude Code's cleanup** before ccrumbs first indexed
+  them stay searchable (marked *transcript deleted*), but can't be resumed or
+  read in full. Ones it had seen are [kept](#kept-transcripts).
+- **Waiting for you** is read from the transcript, so a permission prompt
+  shows as *may need your OK* only after 30 seconds, and a long-running tool
+  can look the same.
 
 ## Contributing
 

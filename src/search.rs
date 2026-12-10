@@ -9,7 +9,8 @@
 //! - `task:N`: sessions of task N (what the Tasks tab uses)
 //! - `t:ABC-123` / a bare `ABC-123` / a Jira or Linear URL: sessions linked to that ticket
 //! - `is:pinned`, `is:hidden` (hidden sessions are left out otherwise), `has:note`
-//! - `is:open`: open right now in a running `claude`; `is:needs`: its PR needs you
+//! - `is:open`: open right now in a running `claude`; `is:waiting`: open and waiting
+//!   for you; `is:needs`: its PR needs you
 //! - `on:tuesday`, `on:yesterday`, `on:2026-11-17`: active that day
 
 use crate::context::Context;
@@ -39,6 +40,7 @@ pub struct Query {
     pub hidden: bool,
     pub has_note: bool,
     pub live: bool,
+    pub waiting: bool,
     pub needs: bool,
     /// `on:tuesday`: active on that local day.
     pub on: Option<chrono::NaiveDate>,
@@ -121,6 +123,8 @@ pub fn parse(q: &str) -> Query {
             out.has_note = true;
         } else if lw == "is:open" || lw == "is:live" {
             out.live = true;
+        } else if lw == "is:waiting" || lw == "is:idle" {
+            out.waiting = true;
         } else if lw == "is:needs" || lw == "is:needs-you" {
             out.needs = true;
         } else if let Some(d) =
@@ -398,7 +402,10 @@ pub fn passes(s: &SessionRow, c: Ctx, q: &Query) -> bool {
     if (q.pinned && !s.pinned) || (q.has_note && s.note.is_none()) {
         return false;
     }
-    if (q.live && s.live.is_none()) || (q.needs && s.needs.is_empty()) {
+    if (q.live && s.live.is_none())
+        || (q.needs && s.needs.is_empty())
+        || (q.waiting && !s.waiting())
+    {
         return false;
     }
     if let Some(d) = q.on
@@ -460,10 +467,12 @@ impl Ranker {
                 continue;
             }
             let here = if o.here_first { c.tier[i] as u32 } else { 0 };
-            // Pinned sessions float to the top of the default view, then ones whose
-            // PR needs you, then ones open right now.
+            // Open sessions waiting for you come first in the default view, then
+            // pinned ones, then ones whose PR needs you, then ones open right now.
             let pin = if q.text.is_empty() && q.prs.is_empty() {
-                if s.pinned {
+                if s.waiting() {
+                    8_000_000
+                } else if s.pinned {
                     4_000_000
                 } else if !s.needs.is_empty() {
                     2_000_000
@@ -530,7 +539,7 @@ fn linked_extra(l: &Links, repo: Option<&str>, n: u32) -> bool {
         .any(|(r, num, _)| *num == n && repo_matches(r, repo))
 }
 
-fn repo_matches(link_repo: &str, want: Option<&str>) -> bool {
+pub fn repo_matches(link_repo: &str, want: Option<&str>) -> bool {
     want.is_none_or(|r| {
         let (lr, r) = (link_repo.to_lowercase(), r.to_lowercase());
         lr == r || lr.ends_with(&format!("/{r}")) || lr.is_empty()

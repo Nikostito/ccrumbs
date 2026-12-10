@@ -1,12 +1,14 @@
 //! ccrumbs — find a Claude Code session fast, see what it did, and which PRs it
 //! created or reviewed, then jump straight back into it.
 
+mod blame;
 mod config;
 mod context;
 mod db;
 mod describe;
 mod github;
 mod index;
+mod keep;
 mod launch;
 mod live;
 mod mcp;
@@ -14,6 +16,8 @@ mod model;
 mod needs;
 mod parse;
 mod prdetect;
+mod projects;
+mod prompts;
 mod prview;
 mod search;
 mod tasks;
@@ -22,6 +26,7 @@ mod theme;
 mod tickets;
 mod transcript;
 mod tui;
+mod watch;
 mod worklog;
 
 use anyhow::{Context as _, Result, bail};
@@ -147,6 +152,41 @@ enum Cmd {
         /// Open it even if it's already open in another terminal.
         #[arg(long)]
         again: bool,
+        /// Say this to Claude as soon as it's resumed.
+        #[arg(short, long, conflicts_with = "tab")]
+        message: Option<String>,
+    },
+    /// Resume a session whose PR needs you with a prompt to fix it (failing CI, a
+    /// conflict, review feedback). `ccrumbs fix #42`, `fix a1b2`, or just `fix`.
+    Fix {
+        /// Session id or PR (`#42`, `acme/web#42`, a PR link). Default: the only
+        /// session that needs you.
+        target: Option<String>,
+        /// Print the command instead of running it.
+        #[arg(long)]
+        print: bool,
+        /// Only show the prompt.
+        #[arg(long)]
+        show: bool,
+    },
+    /// Start a fresh session that carries on where one left off (for a session whose
+    /// context is full): goal, to-dos, files, PRs and Claude's last reply go in its
+    /// first message.
+    Handoff {
+        id: String,
+        /// Print the command instead of running it.
+        #[arg(long)]
+        print: bool,
+        /// Only show the brief.
+        #[arg(long)]
+        show: bool,
+    },
+    /// Which Claude Code session wrote these lines: `ccrumbs blame src/app.rs:40`,
+    /// `src/app.rs:40-60` or a whole file. Uses git blame, then the commits, PRs and
+    /// edits each session made.
+    Blame {
+        /// `file`, `file:line`, `file:first-last` or `file#L3-L9`.
+        target: String,
     },
     /// Sessions whose PR needs you: failing CI, a merge conflict, new reviews or
     /// comments, or approved and ready to merge (checks GitHub with `gh`).
@@ -154,6 +194,22 @@ enum Cmd {
         /// Use what was fetched last time; don't ask GitHub.
         #[arg(long)]
         offline: bool,
+    },
+    /// Notify you when an open session starts waiting for you (Claude finished, or
+    /// may need your OK) or one of your PRs starts needing you. Runs until Ctrl-C.
+    Watch {
+        /// Seconds between checks of the open sessions.
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+        /// Don't check your PRs on GitHub (every 10 minutes otherwise).
+        #[arg(long)]
+        no_prs: bool,
+        /// Only print, no desktop notifications.
+        #[arg(long)]
+        no_notify: bool,
+        /// Also ring the terminal bell.
+        #[arg(long)]
+        bell: bool,
     },
     /// What you worked on, day by day: `ccrumbs log`, `log --on tuesday`, `log --since 2w`.
     Log {
@@ -403,9 +459,10 @@ fn real_main() -> Result<()> {
         Cmd::View { id, outputs } => {
             let sessions = db.load_sessions()?;
             let s = one(&sessions, &id)?;
-            let entries = transcript::load(&s.path);
+            let path = keep::readable(s);
+            let entries = transcript::load(&path);
             if entries.is_empty() {
-                bail!("no readable transcript at {}", s.path);
+                bail!("no readable transcript at {path}");
             }
             println!("{}", p.bold(s.title()));
             print!("{}", transcript::to_text(&entries, outputs));
@@ -419,7 +476,7 @@ fn real_main() -> Result<()> {
         } => {
             let sessions = db.load_sessions()?;
             let s = one(&sessions, &id)?;
-            let md = transcript::to_markdown(s, &transcript::load(&s.path), outputs);
+            let md = transcript::to_markdown(s, &transcript::load(&keep::readable(s)), outputs);
             match output.as_deref() {
                 Some("-") => print!("{md}"),
                 o => {
@@ -492,6 +549,21 @@ fn real_main() -> Result<()> {
             again,
         } => go(&mut db, &cfg, &query.join(" "), print, again),
         Cmd::Needs { offline } => needs_cmd(&p, &db, offline),
+        Cmd::Watch {
+            interval,
+            no_prs,
+            no_notify,
+            bell,
+        } => watch::run(
+            &mut db,
+            &cfg,
+            watch::Opts {
+                interval,
+                prs: !no_prs && cfg.refresh_prs,
+                notify: !no_notify,
+                bell,
+            },
+        ),
         Cmd::Log {
             query,
             on,
@@ -592,21 +664,55 @@ fn real_main() -> Result<()> {
             tab,
             print,
             again,
+            message,
         } => {
             let mut sessions = db.load_sessions()?;
             live::annotate(&mut sessions);
             let s = one(&sessions, &id)?;
-            if print {
-                println!("{}", launch::resume_command(s));
+            resume_with(s, message.as_deref(), print, again, tab)
+        }
+        Cmd::Fix {
+            target,
+            print,
+            show,
+        } => {
+            let mut sessions = db.load_sessions()?;
+            live::annotate(&mut sessions);
+            let metas = db.load_prs()?;
+            let s = fix_target(&sessions, &metas, target.as_deref())?;
+            let Some(prompt) = prompts::fix_prompt(s, &metas) else {
+                bail!(
+                    "nothing to fix for \"{}\" as of the last check (run `ccrumbs needs` to check GitHub again)",
+                    truncate(&s.title(), 60)
+                );
+            };
+            if show {
+                println!("{prompt}");
+                return Ok(());
+            }
+            eprintln!("{}\n", p.dim(&prompt));
+            resume_with(s, Some(&prompt), print, false, false)
+        }
+        Cmd::Blame { target } => {
+            let sessions = db.load_sessions()?;
+            let (file, range) = blame::parse_target(&target);
+            let (path, chunks) = blame::blame(&sessions, &file, range)?;
+            let color = |code: &str, s: String| p.c(code, s);
+            print!("{}", blame::report(&sessions, &path, &chunks, &color));
+            Ok(())
+        }
+        Cmd::Handoff { id, print, show } => {
+            let sessions = db.load_sessions()?;
+            let s = one(&sessions, &id)?;
+            let brief = prompts::handoff(s, &keep::readable(s), &db.load_prs()?);
+            if show {
+                println!("{brief}");
                 Ok(())
-            } else if !again && let Some(msg) = launch::already_open(s)? {
-                eprintln!("{msg}");
-                Ok(())
-            } else if tab {
-                println!("{}", launch::open_tab(s)?);
+            } else if print {
+                println!("{}", launch::fresh_command(s, &brief));
                 Ok(())
             } else {
-                launch::resume_here(s)
+                launch::start_fresh(s, &brief)
             }
         }
         Cmd::Describe {
@@ -677,6 +783,25 @@ fn config_cmd(cmd: Cmd, cfg: &mut Config) -> Result<()> {
                 "refresh_prs      {} (check open PRs' CI and reviews when the picker opens)",
                 cfg.refresh_prs
             );
+            let kept = Db::open()
+                .and_then(|db| db.load_sessions())
+                .map(|ss| {
+                    let gone: Vec<&SessionRow> =
+                        ss.iter().filter(|s| s.missing && s.kept).collect();
+                    (gone.len(), keep::orphan_bytes(&ss))
+                })
+                .unwrap_or((0, 0));
+            println!(
+                "kept transcripts {} ({}; {} deleted by Claude Code are kept, {:.1} MB)",
+                keep::dir().display(),
+                if cfg.keep_transcripts { "on" } else { "off" },
+                kept.0,
+                kept.1 as f64 / 1_048_576.0
+            );
+            println!(
+                "Claude Code      deletes transcripts after {} days (cleanupPeriodDays)",
+                keep::claude_cleanup_days()
+            );
         }
     }
     Ok(())
@@ -703,10 +828,25 @@ fn pick_mode(db: &mut Db, cfg: &Config, query: &str, mode: PickMode) -> Result<(
     match (tui::run(db, cfg, query)?, mode) {
         (tui::Outcome::Resume(s), PickMode::Resume) => launch::resume_here(&s),
         (tui::Outcome::Resume(s), PickMode::Cmd) => {
+            launch::prepare(&s)?;
             println!("{}", launch::resume_command(&s));
             Ok(())
         }
-        (tui::Outcome::Resume(s), PickMode::Dir) => {
+        (tui::Outcome::ResumeWith(s, msg), PickMode::Resume) => {
+            launch::resume_here_with(&s, Some(&msg))
+        }
+        (tui::Outcome::ResumeWith(s, msg), PickMode::Cmd) => {
+            launch::prepare(&s)?;
+            println!("{}", launch::resume_command_with(&s, Some(&msg)));
+            Ok(())
+        }
+        (tui::Outcome::Fresh(s, brief), PickMode::Resume) => launch::start_fresh(&s, &brief),
+        (tui::Outcome::Fresh(s, brief), PickMode::Cmd) => {
+            println!("{}", launch::fresh_command(&s, &brief));
+            Ok(())
+        }
+        (tui::Outcome::ResumeWith(s, _) | tui::Outcome::Fresh(s, _), PickMode::Dir)
+        | (tui::Outcome::Resume(s), PickMode::Dir) => {
             println!("{}", s.resume_dir());
             Ok(())
         }
@@ -956,6 +1096,7 @@ fn go(db: &mut Db, cfg: &Config, query: &str, print: bool, again: bool) -> Resul
     }
     let run = |s: &SessionRow| -> Result<()> {
         if print {
+            launch::prepare(s)?;
             println!("{}", launch::resume_command(s));
             Ok(())
         } else if !again && let Some(msg) = launch::already_open(s)? {
@@ -972,7 +1113,7 @@ fn go(db: &mut Db, cfg: &Config, query: &str, print: bool, again: bool) -> Resul
             let tier = |s: &SessionRow| c.tier(s);
             sessions
                 .iter()
-                .filter(|s| !s.missing && tier(s) > 0)
+                .filter(|s| (!s.missing || s.kept) && tier(s) > 0)
                 .max_by_key(|s| (tier(s), s.ended.clone()))
         });
         return match best {
@@ -1016,7 +1157,7 @@ fn go(db: &mut Db, cfg: &Config, query: &str, print: bool, again: bool) -> Resul
                         }
                     })
                     .collect();
-                if local.len() == 1 && !sessions[local[0]].missing {
+                if local.len() == 1 && (!sessions[local[0]].missing || sessions[local[0]].kept) {
                     return run(&sessions[local[0]]);
                 }
             }
@@ -1060,6 +1201,97 @@ fn go(db: &mut Db, cfg: &Config, query: &str, print: bool, again: bool) -> Resul
         );
     }
     pick(db, cfg, query)
+}
+
+/// Resume `s` (with a first message, if any): print the command, switch to where it's
+/// already open, open a tab, or take over this terminal.
+fn resume_with(
+    s: &SessionRow,
+    msg: Option<&str>,
+    print: bool,
+    again: bool,
+    tab: bool,
+) -> Result<()> {
+    if print {
+        launch::prepare(s)?;
+        println!("{}", launch::resume_command_with(s, msg));
+        Ok(())
+    } else if !again && s.live.is_some() {
+        if let Some(m) = msg {
+            launch::copy(m);
+        }
+        let switched = launch::already_open(s)?.unwrap_or_default();
+        eprintln!(
+            "{switched}{}",
+            if msg.is_some() {
+                " (the message is on your clipboard: paste it there)"
+            } else {
+                ""
+            }
+        );
+        Ok(())
+    } else if tab {
+        println!("{}", launch::open_tab(s)?);
+        Ok(())
+    } else {
+        launch::resume_here_with(s, msg)
+    }
+}
+
+/// The session `ccrumbs fix` works on: by id, by PR (its latest session that created
+/// or worked on it), or the only one that needs you.
+fn fix_target<'a>(
+    sessions: &'a [SessionRow],
+    metas: &[model::PrMeta],
+    target: Option<&str>,
+) -> Result<&'a SessionRow> {
+    let needing: Vec<&SessionRow> = sessions
+        .iter()
+        .filter(|s| prompts::fix_prompt(s, metas).is_some())
+        .collect();
+    let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+        return match needing.as_slice() {
+            [] => bail!(
+                "no session's PR needs you as of the last check (`ccrumbs needs` checks GitHub)"
+            ),
+            [s] => Ok(s),
+            many => {
+                let list: Vec<String> = many
+                    .iter()
+                    .map(|s| format!("  {}  {}", s.short_id(), truncate(&s.title(), 70)))
+                    .collect();
+                bail!(
+                    "{} sessions need you; say which:\n{}",
+                    many.len(),
+                    list.join("\n")
+                )
+            }
+        };
+    };
+    let q = search::parse(t);
+    if q.text.is_empty() && q.prs.len() == 1 {
+        let (repo, n) = &q.prs[0];
+        let owns = |s: &&SessionRow| {
+            s.prs.iter().any(|l| {
+                l.number == *n
+                    && matches!(l.role, Role::Created | Role::WorkedOn)
+                    && repo
+                        .as_deref()
+                        .is_none_or(|r| l.repo.is_empty() || search::repo_matches(&l.repo, Some(r)))
+            })
+        };
+        // Prefer a session with something to fix; `sessions` is newest first.
+        if let Some(s) = needing
+            .iter()
+            .copied()
+            .find(owns)
+            .or_else(|| sessions.iter().find(owns))
+        {
+            return Ok(s);
+        }
+        bail!("none of your sessions created or worked on {t}");
+    }
+    one(sessions, t)
 }
 
 fn one<'a>(sessions: &'a [SessionRow], id: &str) -> Result<&'a SessionRow> {
@@ -1110,8 +1342,8 @@ fn print_row(p: &Paint, s: &SessionRow, long: bool) {
         .iter()
         .map(|t| format!(" {}", p.c("36", t)))
         .collect();
-    if s.live.is_some() {
-        tickets.push_str(&format!(" {}", p.c("32", "● open")));
+    if let Some(l) = &s.live {
+        tickets.push_str(&format!(" {}", live_label(p, l)));
     }
     if !s.needs.is_empty() {
         tickets.push_str(&format!(" {}", p.c("31", "! needs you")));
@@ -1223,10 +1455,9 @@ fn needs_cmd(p: &Paint, db: &Db, offline: bool) -> Result<()> {
             age(s.ended.as_deref().or(s.started.as_deref())),
             truncate(&s.project_name(), 18),
             p.bold(truncate(&s.title(), 72)),
-            if s.live.is_some() {
-                format!("  {}", p.c("32", "● open"))
-            } else {
-                String::new()
+            match &s.live {
+                Some(l) => format!("  {}", live_label(p, l)),
+                None => String::new(),
             }
         );
         for n in &s.needs {
@@ -1369,9 +1600,18 @@ fn show(p: &Paint, s: &SessionRow, sessions: &[SessionRow], prs: &[PrEntry]) {
     );
     println!("{}", home_short(&s.resume_dir()));
     if let Some(l) = &s.live {
+        let what = format!(
+            "● open now in another terminal ({}): {}",
+            l.tty,
+            l.activity.label()
+        );
         println!(
             "{}",
-            p.c("32", format!("● open now in another terminal ({})", l.tty))
+            if l.activity.needs_you() {
+                p.c("33", what)
+            } else {
+                p.c("32", what)
+            }
         );
     }
     let mut meta = format!(
@@ -1516,15 +1756,32 @@ fn show(p: &Paint, s: &SessionRow, sessions: &[SessionRow], prs: &[PrEntry]) {
         }
     }
     println!();
-    if s.missing {
+    if s.missing && !s.kept {
         println!(
             "{}",
             p.c("31", "Transcript no longer on disk — it can't be resumed.")
         );
     } else {
+        if s.missing {
+            println!(
+                "{}",
+                p.c(
+                    "33",
+                    "Claude Code deleted this transcript; ccrumbs kept a copy and puts it back when you resume."
+                )
+            );
+        }
         println!("Resume: {}", p.bold(launch::resume_command(s)));
     }
-    println!("{}", p.dim(format!("Transcript: {}", s.path)));
+    println!("{}", p.dim(format!("Transcript: {}", keep::readable(s))));
+}
+
+/// `● open` / `◆ waiting for you` for the session lists.
+fn live_label(p: &Paint, l: &live::Live) -> String {
+    match l.activity {
+        live::Activity::Working => p.c("32", "● open"),
+        a => p.c("33", format!("◆ {}", a.label())),
+    }
 }
 
 fn print_task(p: &Paint, t: &tasks::Task, sessions: &[SessionRow], prs: &[PrEntry]) {

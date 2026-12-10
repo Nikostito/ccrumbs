@@ -6,6 +6,48 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+### Fixed
+- After closing a session and starting a new `claude` in the same terminal,
+  the old session showed as **Open now** and Enter switched to the new one.
+  ccrumbs now reads which session each `claude` has open from Claude Code's
+  own `~/.claude/sessions/<pid>.json` (exact, also after `/clear`), and only
+  guesses from the directory when that file isn't there.
+- `ccrumbs blame` on Windows: paths are no longer turned into `\\?\C:\…`
+  form, which didn't match the paths in transcripts.
+
+### Added
+- `^y` copies the session id, which the card now shows under the title.
+  Copying the resume command moved to `^x y`.
+- **Waiting for you.** Open sessions where Claude finished its turn, asks a
+  question or shows a plan (◆), or has had a tool call pending for 30 s,
+  usually a permission prompt (◇), are listed first with how long they've
+  been idle. `is:waiting` filters to them.
+- `ccrumbs watch`: a line and a desktop notification when an open session
+  starts waiting for you, or one of your PRs starts needing you.
+- `ccrumbs fix [id | #PR]` and **Alt-Enter** / `^x r`: resume a session with a
+  first message that says what its PR needs (failing CI, a conflict, review
+  feedback) and how to look into it. `ccrumbs resume -m "…"` resumes with any
+  message.
+- `ccrumbs handoff <id>` and `^x f`: a fresh session in the same directory,
+  started with a brief of where the old one left off (asks, to-dos, files,
+  PRs, tickets, last reply, PR news, transcript path).
+- `ccrumbs blame <file[:line[-end]]>` and the MCP `blame` tool: which session
+  wrote those lines, from the commits each session made, the PRs it created,
+  and its edits.
+- **Projects view** (Tab): projects under the folder you started in first.
+  Enter shows or hides a project in the other views, Alt-Enter shows only
+  it, Esc shows all again, and `^x j` limits to the selection's project. The
+  choice is remembered per starting folder.
+- **Kept transcripts**: ccrumbs keeps a hard link (or copy) of every
+  transcript, so the ones Claude Code's cleanup deletes can still be read,
+  exported and resumed (it's put back first). `"keep_transcripts": false`
+  turns it off; `ccrumbs config` shows what's kept.
+
+### Changed
+- The index is rebuilt once, to record the commits each session made.
+
 ## [0.4.0] - 2026-12-10
 
 ### Fixed
@@ -126,6 +168,7 @@ Python tool called cctrail.
 - `~/.cctrail` (index, pins, notes, settings) is copied to `~/.ccrumbs` on
   first run, and the `CCTRAIL_*` environment variables still work.
 
+[0.5.0]: https://github.com/nikostito/ccrumbs/releases/tag/v0.5.0
 [0.4.0]: https://github.com/nikostito/ccrumbs/releases/tag/v0.4.0
 [0.3.1]: https://github.com/nikostito/ccrumbs/releases/tag/v0.3.1
 [0.3.0]: https://github.com/nikostito/ccrumbs/releases/tag/v0.3.0

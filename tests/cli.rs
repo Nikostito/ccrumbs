@@ -55,7 +55,8 @@ impl Env {
     }
 
     fn session(&self, cwd: &str, id: &str, records: Vec<Value>) {
-        let dir = self.projects().join(cwd.replace('/', "-"));
+        // As Claude Code names the folder: `C:\Users\me` becomes `C--Users-me`.
+        let dir = self.projects().join(cwd.replace(['/', '\\', ':'], "-"));
         std::fs::create_dir_all(&dir).unwrap();
         let body: Vec<String> = records.iter().map(|r| r.to_string()).collect();
         std::fs::write(dir.join(format!("{id}.jsonl")), body.join("\n") + "\n").unwrap();
@@ -293,6 +294,24 @@ fn deleted_transcripts_survive_a_full_rebuild() {
     .unwrap();
     e.ok(&["index"]);
     e.ok(&["index", "--full"]);
+    // ccrumbs kept a copy: still readable, and resuming puts it back.
+    let show = e.ok(&["show", "eeee"]);
+    assert!(show.contains("ccrumbs kept a copy"), "{show}");
+    assert!(!e.ok(&["view", "eeee"]).trim().is_empty());
+    let original = e
+        .projects()
+        .join("-work-docs/eeeeeeee-0000-4000-8000-000000000005.jsonl");
+    e.ok(&["resume", "eeee", "--print"]);
+    assert!(original.is_file(), "restored for resuming");
+    let show = e.ok(&["show", "eeee"]);
+    assert!(
+        show.contains("Resume:") && !show.contains("kept a copy"),
+        "{show}"
+    );
+    // Without a kept copy, it's gone for good.
+    std::fs::remove_file(&original).unwrap();
+    std::fs::remove_dir_all(e.root.join("data/transcripts")).unwrap();
+    e.ok(&["index"]);
     let show = e.ok(&["show", "eeee"]);
     assert!(show.contains("Transcript no longer on disk"), "{show}");
     // A wrong projects folder must not mark everything as deleted.
@@ -369,7 +388,8 @@ fn mcp_server() {
             "search_sessions",
             "get_session",
             "read_transcript",
-            "find_pr"
+            "find_pr",
+            "blame"
         ]
     );
     let story = r[2]["result"]["content"][0]["text"].as_str().unwrap();
@@ -427,4 +447,90 @@ fn where_you_left_off_and_work_log() {
     let on = e.ok(&["list", "-s", "on:2026-03-02"]);
     assert!(on.contains("bbbbbbbb") && !on.contains("aaaaaaaa"), "{on}");
     assert!(e.ok(&["needs", "--offline"]).contains("Nothing needs you"));
+}
+
+#[test]
+fn blame_finds_the_session_that_wrote_a_line() {
+    let e = Env::new("blame");
+    let repo = e.root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    // Resolved like ccrumbs does (macOS /tmp is a symlink), minus Windows' `\\?\`.
+    let repo = std::fs::canonicalize(&repo).unwrap();
+    let repo = PathBuf::from(
+        repo.to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or_else(|| repo.to_string_lossy().into_owned()),
+    );
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .args(["-c", "user.name=Dev", "-c", "user.email=dev@example.com"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(
+        repo.join("app.py"),
+        "def greet(name):\n    return f'hello {name}'\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "Add greet"]);
+    let sha = git(&["rev-parse", "--short=7", "HEAD"]);
+    // Not committed yet: written by a second session.
+    std::fs::write(
+        repo.join("app.py"),
+        "def greet(name):\n    return f'hello {name}'\n\ndef shout(name):\n    return greet(name).upper()\n",
+    )
+    .unwrap();
+
+    let cwd = repo.to_string_lossy().to_string();
+    let file = format!("{cwd}/app.py");
+    let user = |t: &str, text: &str| json!({"type":"user","cwd":cwd,"gitBranch":"main","timestamp":t,"message":{"role":"user","content":text}});
+    let tool = |t: &str, id: &str, name: &str, input: Value| {
+        json!({"type":"assistant","timestamp":t,"message":{"id":format!("m-{id}"),"model":"m",
+            "content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
+    };
+    let result = |t: &str, id: &str, out: &str| json!({"type":"user","timestamp":t,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":out}]}});
+    e.session(
+        &cwd,
+        "11111111-0000-4000-8000-000000000001",
+        vec![
+            user("2026-03-10T09:00:00Z", "Write a greet function"),
+            tool("2026-03-10T09:01:00Z", "g1", "Write", json!({"file_path": file, "content": "def greet(name):\n    return f'hello {name}'\n"})),
+            result("2026-03-10T09:01:00Z", "g1", "ok"),
+            tool("2026-03-10T09:02:00Z", "g2", "Bash", json!({"command": "git add . && git commit -m 'Add greet'"})),
+            result("2026-03-10T09:02:00Z", "g2", &format!("[main (root-commit) {sha}] Add greet\n 1 file changed")),
+        ],
+    );
+    e.session(
+        &cwd,
+        "22222222-0000-4000-8000-000000000002",
+        vec![
+            user("2026-03-11T09:00:00Z", "Add a shout helper"),
+            tool("2026-03-11T09:01:00Z", "s1", "Edit", json!({"file_path": file, "old_string": "", "new_string": "def shout(name):\n    return greet(name).upper()\n"})),
+            result("2026-03-11T09:01:00Z", "s1", "ok"),
+        ],
+    );
+    let first = e.ok(&["blame", &format!("{file}:2")]);
+    assert!(
+        first.contains("11111111") && first.contains("made this commit"),
+        "{first}"
+    );
+    assert!(!first.contains("22222222"), "{first}");
+    let second = e.ok(&["blame", &format!("{file}:4-5")]);
+    assert!(
+        second.contains("not committed yet") && second.contains("22222222"),
+        "{second}"
+    );
+    assert!(!second.contains("11111111"), "{second}");
+    assert!(!e.run(&["blame", "/nonexistent/file.rs"]).status.success());
 }
