@@ -55,7 +55,8 @@ impl Env {
     }
 
     fn session(&self, cwd: &str, id: &str, records: Vec<Value>) {
-        let dir = self.projects().join(cwd.replace('/', "-"));
+        // As Claude Code names the folder: `C:\Users\me` becomes `C--Users-me`.
+        let dir = self.projects().join(cwd.replace(['/', '\\', ':'], "-"));
         std::fs::create_dir_all(&dir).unwrap();
         let body: Vec<String> = records.iter().map(|r| r.to_string()).collect();
         std::fs::write(dir.join(format!("{id}.jsonl")), body.join("\n") + "\n").unwrap();
