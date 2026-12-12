@@ -79,6 +79,10 @@ enum InputKind {
         prefix: String,
         key: String,
     },
+    /// The first message to send when resuming.
+    ResumePrompt {
+        id: String,
+    },
 }
 
 /// One row of the `^k` / `^b` list.
@@ -112,11 +116,25 @@ enum Action {
     NewTab,
     CopyCmd,
     CopyId,
+    ResumeWith,
+    Handoff,
+    OnlyProject,
     /// Enter (not in the menu).
     Resume,
 }
 
 const MENU: &[(char, Action, &str)] = &[
+    (
+        'r',
+        Action::ResumeWith,
+        "resume with a message (a fix, if its PR needs you)",
+    ),
+    ('f', Action::Handoff, "fresh session with a hand-off brief"),
+    (
+        'j',
+        Action::OnlyProject,
+        "show only this project (again: all)",
+    ),
     ('v', Action::View, "view the conversation"),
     ('b', Action::OpenPr, "open its PR in the browser"),
     ('k', Action::OpenTicket, "open its Jira / Linear ticket"),
@@ -130,7 +148,7 @@ const MENU: &[(char, Action, &str)] = &[
     ('d', Action::Describe, "describe with Claude"),
     ('o', Action::NewTab, "resume in a new terminal tab"),
     ('y', Action::CopyCmd, "copy the resume command"),
-    ('c', Action::CopyId, "copy the session id"),
+    ('c', Action::CopyId, "copy the session id (^y)"),
 ];
 
 /// Full-screen conversation reader.
@@ -195,7 +213,7 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
 
 impl Viewer {
     fn new(session: SessionRow) -> Viewer {
-        let entries = transcript::load(&session.path);
+        let entries = transcript::load(&crate::keep::readable(&session));
         Viewer {
             session,
             entries,
@@ -293,6 +311,10 @@ use std::collections::HashMap;
 
 pub enum Outcome {
     Resume(Box<SessionRow>),
+    /// Resume with a first message for Claude.
+    ResumeWith(Box<SessionRow>, String),
+    /// Start a new session in its directory with a hand-off brief.
+    Fresh(Box<SessionRow>, String),
     /// Switched to the terminal where the session is already open.
     Switched(String),
     Quit,
@@ -303,6 +325,7 @@ enum Tab {
     Sessions,
     Tasks,
     Prs,
+    Projects,
 }
 
 struct App {
@@ -310,6 +333,13 @@ struct App {
     prs: Vec<PrEntry>,
     pr_by_key: HashMap<(String, u32), usize>,
     tasks: Vec<Task>,
+    projects: Vec<crate::projects::Project>,
+    /// Each session's project.
+    project_of: Vec<usize>,
+    /// The projects the lists are narrowed to (their roots); empty shows all.
+    only: std::collections::BTreeSet<String>,
+    /// Where ccrumbs was started, unless that's too generic (home, `/`).
+    launch_dir: Option<String>,
     corpus: Corpus,
     ranker: Ranker,
     ctx: Option<Context>,
@@ -321,9 +351,11 @@ struct App {
     shown: Vec<usize>,
     pr_shown: Vec<usize>,
     task_shown: Vec<usize>,
+    proj_shown: Vec<usize>,
     list: ListState,
     pr_list: ListState,
     task_list: ListState,
+    proj_list: ListState,
     preview_scroll: u16,
     status: String,
     viewer: Option<Viewer>,
@@ -332,8 +364,8 @@ struct App {
     input: Option<(InputKind, LineEdit)>,
     /// The `^k` / `^b` list of every ticket or PR of the selection.
     pick: Option<Picker>,
-    /// First visible row of each list (Sessions, Tasks, PRs).
-    offsets: [usize; 3],
+    /// First visible row of each list (Sessions, Tasks, PRs, Projects).
+    offsets: [usize; 4],
     /// The `?` overlay.
     help: bool,
     /// Editor chooser: the editors found, and which one is highlighted.
@@ -390,11 +422,27 @@ const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 
 impl App {
     fn new(db: &Db, initial: &str, ctx: Option<Context>) -> Result<App> {
+        let launch_dir = std::env::current_dir()
+            .ok()
+            .map(|d| crate::text::norm_path(&d.to_string_lossy()))
+            .filter(|d| {
+                d.len() > 1
+                    && dirs::home_dir()
+                        .is_none_or(|h| crate::text::norm_path(&h.to_string_lossy()) != *d)
+            });
+        let only = launch_dir
+            .as_deref()
+            .map(crate::projects::chosen)
+            .unwrap_or_default();
         let mut app = App {
             sessions: vec![],
             prs: vec![],
             pr_by_key: HashMap::new(),
             tasks: vec![],
+            projects: vec![],
+            project_of: vec![],
+            only,
+            launch_dir,
             corpus: Corpus::new(&[], None, vec![], &[]),
             ranker: Ranker::default(),
             here_first: ctx.is_some(),
@@ -406,16 +454,18 @@ impl App {
             shown: vec![],
             pr_shown: vec![],
             task_shown: vec![],
+            proj_shown: vec![],
             list: ListState::default(),
             pr_list: ListState::default(),
             task_list: ListState::default(),
+            proj_list: ListState::default(),
             preview_scroll: 0,
             status: String::new(),
             viewer: None,
             menu: false,
             input: None,
             pick: None,
-            offsets: [0; 3],
+            offsets: [0; 4],
             help: false,
             editor_pick: None,
             confirm_again: None,
@@ -438,6 +488,14 @@ impl App {
             .collect();
         let (tasks, task_of) = tasks::build(&self.sessions, &self.prs);
         self.tasks = tasks;
+        let (projects, project_of) =
+            crate::projects::build(&self.sessions, self.launch_dir.as_deref());
+        self.projects = projects;
+        self.project_of = project_of;
+        // Forget chosen projects that have no sessions any more.
+        let roots: std::collections::HashSet<&str> =
+            self.projects.iter().map(|p| p.root.as_str()).collect();
+        self.only.retain(|r| roots.contains(r.as_str()));
         self.corpus = Corpus::new(&self.sessions, self.ctx.as_ref(), task_of, &self.prs);
         self.refilter(db);
         Ok(())
@@ -464,6 +522,10 @@ impl App {
             };
             self.ranker.rank(&self.sessions, &self.corpus, &q, opts)
         };
+        if !self.only.is_empty() {
+            let keep: Vec<bool> = (0..self.sessions.len()).map(|i| self.in_scope(i)).collect();
+            self.shown.retain(|&i| keep[i]);
+        }
         // Tasks follow the session ranking: a task shows up where its best session is.
         let mut seen = vec![false; self.tasks.len()];
         self.task_shown = self
@@ -473,9 +535,24 @@ impl App {
             .filter(|&t| !std::mem::replace(&mut seen[t], true))
             .collect();
         let text = q.text.to_lowercase();
+        let scope_repos: Vec<&str> = self
+            .projects
+            .iter()
+            .filter(|p| self.only.contains(&p.root))
+            .filter_map(|p| p.repo.as_deref())
+            .collect();
         self.pr_shown = (0..self.prs.len())
             .filter(|&i| {
                 let p = &self.prs[i];
+                if !self.only.is_empty()
+                    && !p
+                        .links
+                        .iter()
+                        .any(|l| l.session.is_some_and(|s| self.in_scope(s)))
+                    && !scope_repos.iter().any(|r| r.eq_ignore_ascii_case(&p.repo))
+                {
+                    return false;
+                }
                 if !q.prs.is_empty() {
                     return !prview::lookup(std::slice::from_ref(p), &format_ref(&q.prs[0]))
                         .is_empty();
@@ -495,6 +572,19 @@ impl App {
             .collect();
         // Grouped by state for display; the sort is stable, so recency holds within a group.
         self.pr_shown.sort_by_key(|&i| pr_group_rank(&self.prs[i]));
+        let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+        self.proj_shown = (0..self.projects.len())
+            .filter(|&i| {
+                let p = &self.projects[i];
+                let hay = format!("{} {}", p.root, p.repo.as_deref().unwrap_or("")).to_lowercase();
+                words.iter().all(|w| hay.contains(w.as_str()))
+            })
+            .collect();
+        // Keep the cursor on the same project while toggling.
+        let keep = self
+            .proj_list
+            .selected()
+            .and_then(|k| self.proj_shown.get(k).copied());
         self.list
             .select(if self.shown.is_empty() { None } else { Some(0) });
         self.task_list.select(if self.task_shown.is_empty() {
@@ -507,7 +597,55 @@ impl App {
         } else {
             Some(0)
         });
+        self.proj_list.select(if self.proj_shown.is_empty() {
+            None
+        } else {
+            Some(
+                keep.and_then(|p| self.proj_shown.iter().position(|&x| x == p))
+                    .unwrap_or(0),
+            )
+        });
         self.preview_scroll = 0;
+    }
+
+    /// Is session `i` in one of the chosen projects (or are none chosen)?
+    fn in_scope(&self, i: usize) -> bool {
+        self.only.is_empty()
+            || self
+                .project_of
+                .get(i)
+                .is_some_and(|&p| self.only.contains(&self.projects[p].root))
+    }
+
+    fn selected_project(&self) -> Option<&crate::projects::Project> {
+        self.proj_list
+            .selected()
+            .and_then(|i| self.proj_shown.get(i))
+            .map(|&i| &self.projects[i])
+    }
+
+    /// Add the project to the chosen ones, or take it out; with `alone`, show only it.
+    fn toggle_project(&mut self, db: &Db, root: &str, alone: bool) {
+        let name = crate::text::file_name(root).to_string();
+        if alone {
+            let was_alone = self.only.len() == 1 && self.only.contains(root);
+            self.only.clear();
+            if !was_alone {
+                self.only.insert(root.to_string());
+            }
+        } else if !self.only.remove(root) {
+            self.only.insert(root.to_string());
+        }
+        if let Some(h) = &self.launch_dir {
+            crate::projects::remember(h, &self.only);
+        }
+        self.refilter(db);
+        self.status = match self.only.len() {
+            0 => "Showing every project".into(),
+            1 if self.only.contains(root) => format!("Showing only {name}"),
+            n if self.only.contains(root) => format!("Added {name}: showing {n} projects"),
+            n => format!("Took out {name}: showing {n} projects"),
+        };
     }
 
     fn selected(&self) -> Option<&SessionRow> {
@@ -536,6 +674,7 @@ impl App {
             Tab::Sessions => (&mut self.list, self.shown.len()),
             Tab::Tasks => (&mut self.task_list, self.task_shown.len()),
             Tab::Prs => (&mut self.pr_list, self.pr_shown.len()),
+            Tab::Projects => (&mut self.proj_list, self.proj_shown.len()),
         };
         if len == 0 {
             return;
@@ -699,7 +838,14 @@ impl App {
             Tab::Prs => self
                 .selected_pr()
                 .and_then(|p| p.links.iter().find_map(|l| l.session)),
+            // A project's newest session.
+            Tab::Projects => self.selected_project().map(|p| p.sessions[0]),
         }
+    }
+
+    /// Every PR's stored GitHub metadata.
+    fn pr_metas(&self) -> Vec<crate::model::PrMeta> {
+        self.prs.iter().filter_map(|p| p.meta.clone()).collect()
     }
 
     /// PRs of session `i`: the ones in its transcript, then the ones the PRs view
@@ -760,7 +906,7 @@ impl App {
                 .selected_task()
                 .map(|t| t.prs.clone())
                 .unwrap_or_default(),
-            Tab::Sessions => self
+            Tab::Sessions | Tab::Projects => self
                 .target_idx()
                 .map(|i| self.session_pr_indices(i))
                 .unwrap_or_default(),
@@ -795,7 +941,7 @@ impl App {
                 }
                 out
             }
-            Tab::Sessions => self
+            Tab::Sessions | Tab::Projects => self
                 .target_idx()
                 .map(|i| self.session_tickets(i))
                 .unwrap_or_default(),
@@ -810,8 +956,8 @@ impl App {
                 .selected_task()
                 .and_then(|t| t.prs.first())
                 .and_then(|&pi| pr_url(&self.prs[pi])),
-            Tab::Sessions => {
-                let s = self.selected()?;
+            Tab::Sessions | Tab::Projects => {
+                let s = self.target()?;
                 let (l, _) = s
                     .pr_summary()
                     .into_iter()
@@ -834,11 +980,12 @@ impl App {
     /// Look for running `claude` processes again; re-sort the list if that changed
     /// which sessions are open, keeping the selection.
     fn refresh_live(&mut self, db: &Db) {
-        let snapshot = |sessions: &[SessionRow]| -> Vec<(usize, u32)> {
+        // Re-sort when a session opens, closes, or starts or stops waiting for you.
+        let snapshot = |sessions: &[SessionRow]| -> Vec<(usize, u32, crate::live::Activity)> {
             sessions
                 .iter()
                 .enumerate()
-                .filter_map(|(i, s)| s.live.as_ref().map(|l| (i, l.pid)))
+                .filter_map(|(i, s)| s.live.as_ref().map(|l| (i, l.pid, l.activity)))
                 .collect()
         };
         let before = snapshot(&self.sessions);
@@ -1097,7 +1244,7 @@ fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step
         }
         Action::View => {
             if let Some(s) = app.target().cloned() {
-                if !std::path::Path::new(&s.path).exists() {
+                if !std::path::Path::new(&crate::keep::readable(&s)).exists() {
                     app.status = "The transcript file is gone (Claude Code retention).".into();
                 } else {
                     app.viewer = Some(Viewer::new(s));
@@ -1118,7 +1265,11 @@ fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step
                 let dir = crate::config::data_dir().join("exports");
                 std::fs::create_dir_all(&dir)?;
                 let path = dir.join(transcript::file_name(&s));
-                let md = transcript::to_markdown(&s, &transcript::load(&s.path), false);
+                let md = transcript::to_markdown(
+                    &s,
+                    &transcript::load(&crate::keep::readable(&s)),
+                    false,
+                );
                 std::fs::write(&path, md)?;
                 launch::copy(&path.to_string_lossy());
                 app.status = format!("Exported to {} (path copied)", path.display());
@@ -1169,7 +1320,7 @@ fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step
             if let Some(s) = app.target() {
                 app.status = match launch::open_tab(s) {
                     Ok(m) => m,
-                    Err(e) => format!("{e} — use ctrl-y to copy the command"),
+                    Err(e) => format!("{e} — use ^x y to copy the command"),
                 };
             }
         }
@@ -1177,14 +1328,44 @@ fn do_action(app: &mut App, a: Action, db: &mut Db, cfg: &Config) -> Result<Step
             if let Some(s) = app.target() {
                 let cmd = launch::resume_command(s);
                 launch::copy(&cmd);
-                app.status = format!("Copied: {cmd}");
+                app.status = format!("Copied: {cmd}   (^y copies the session id)");
             }
         }
         Action::Resume => {}
         Action::CopyId => {
             if let Some(s) = app.target() {
                 launch::copy(&s.id);
-                app.status = format!("Copied: {}", s.id);
+                app.status = format!(
+                    "Copied the session id {}   (^x y copies the resume command)",
+                    s.id
+                );
+            }
+        }
+        Action::ResumeWith => {
+            if let Some(s) = app.target().cloned() {
+                if s.missing && !s.kept {
+                    app.status = "This transcript was deleted by Claude Code's retention; it can't be resumed.".into();
+                } else {
+                    let metas = app.pr_metas();
+                    let prompt = crate::prompts::fix_prompt(&s, &metas).unwrap_or_default();
+                    app.input = Some((
+                        InputKind::ResumePrompt { id: s.id.clone() },
+                        LineEdit::new(&prompt),
+                    ));
+                }
+            }
+        }
+        Action::OnlyProject => {
+            if let Some(&p) = app.target_idx().and_then(|i| app.project_of.get(i)) {
+                let root = app.projects[p].root.clone();
+                app.toggle_project(db, &root, true);
+            }
+        }
+        Action::Handoff => {
+            if let Some(s) = app.target().cloned() {
+                let path = crate::keep::readable(&s);
+                let brief = crate::prompts::handoff(&s, &path, &app.pr_metas());
+                return Ok(Step::Exit(Outcome::Fresh(Box::new(s), brief)));
             }
         }
     }
@@ -1301,7 +1482,7 @@ fn viewer_key(app: &mut App, k: KeyEvent) -> Step {
         }
         KeyCode::Enter => {
             let s = v.session.clone();
-            if !s.missing {
+            if !s.missing || s.kept {
                 return Step::Exit(Outcome::Resume(Box::new(s)));
             }
         }
@@ -1350,6 +1531,32 @@ fn input_key(app: &mut App, k: KeyEvent, db: &mut Db) -> Result<Step> {
                     } else {
                         "Note saved (it's searchable too)".into()
                     };
+                }
+                InputKind::ResumePrompt { id } => {
+                    let Some(s) = app.sessions.iter().find(|s| s.id == id).cloned() else {
+                        return Ok(Step::Stay);
+                    };
+                    if s.live.is_some() {
+                        // It's open elsewhere: go there, with the message ready to paste.
+                        if !text.is_empty() {
+                            launch::copy(&text);
+                        }
+                        if let Some(l) = &s.live {
+                            return Ok(match crate::live::focus(l) {
+                                Ok(m) => Step::Exit(Outcome::Switched(format!(
+                                    "\"{}\" is already open: {m}. The message is on your clipboard.",
+                                    truncate(&s.title(), 50)
+                                ))),
+                                Err(e) => {
+                                    app.status = format!(
+                                        "{e}. The message is on your clipboard: paste it there."
+                                    );
+                                    Step::Stay
+                                }
+                            });
+                        }
+                    }
+                    return Ok(Step::Exit(Outcome::ResumeWith(Box::new(s), text)));
                 }
                 InputKind::TicketLink { prefix, key } => {
                     if text.is_empty() {
@@ -1477,7 +1684,16 @@ fn on_key(
         }
         return Ok(Step::Stay);
     }
+    if app.tab == Tab::Projects && k.code == KeyCode::Enter && ctrl {
+        // Alt-Enter on a project: show only it (again: show every project).
+        if let Some(root) = app.selected_project().map(|p| p.root.clone()) {
+            app.toggle_project(db, &root, true);
+        }
+        return Ok(Step::Stay);
+    }
     let action = match (k.code, ctrl) {
+        // Alt-Enter: resume with a message.
+        (KeyCode::Enter, true) => Some(Action::ResumeWith),
         (KeyCode::Char('x'), true) => {
             app.menu = true;
             return Ok(Step::Stay);
@@ -1489,7 +1705,7 @@ fn on_key(
         (KeyCode::Char('s'), true) => Some(Action::Pin),
         (KeyCode::Char('d'), true) => Some(Action::Describe),
         (KeyCode::Char('o'), true) => Some(Action::NewTab),
-        (KeyCode::Char('y'), true) => Some(Action::CopyCmd),
+        (KeyCode::Char('y'), true) => Some(Action::CopyId),
         _ => None,
     };
     if let Some(a) = action {
@@ -1501,6 +1717,14 @@ fn on_key(
         (KeyCode::Esc, _) => {
             if app.query.has_selection() {
                 app.query.deselect();
+            } else if query_empty && !app.only.is_empty() {
+                // First Esc shows every project again; the next one quits.
+                app.only.clear();
+                if let Some(h) = &app.launch_dir {
+                    crate::projects::remember(h, &app.only);
+                }
+                app.refilter(db);
+                app.status = "Showing every project (Esc again quits)".into();
             } else if query_empty {
                 return Ok(Step::Exit(Outcome::Quit));
             } else {
@@ -1511,7 +1735,7 @@ fn on_key(
         (KeyCode::Enter, _) => match app.tab {
             Tab::Sessions => {
                 if let Some(s) = app.selected().cloned() {
-                    if s.missing {
+                    if s.missing && !s.kept {
                         app.status = "This transcript was deleted by Claude Code's retention; it can't be resumed.".into();
                     } else if let Some(step) = already_open(app, db, &s, Action::Resume, &confirm) {
                         return Ok(step);
@@ -1532,6 +1756,11 @@ fn on_key(
                     );
                 }
             }
+            Tab::Projects => {
+                if let Some(root) = app.selected_project().map(|p| p.root.clone()) {
+                    app.toggle_project(db, &root, false);
+                }
+            }
             Tab::Prs => {
                 if let Some(p) = app.selected_pr() {
                     let q = if p.repo.is_empty() {
@@ -1550,15 +1779,17 @@ fn on_key(
             app.tab = match app.tab {
                 Tab::Sessions => Tab::Tasks,
                 Tab::Tasks => Tab::Prs,
-                Tab::Prs => Tab::Sessions,
+                Tab::Prs => Tab::Projects,
+                Tab::Projects => Tab::Sessions,
             };
             app.preview_scroll = 0;
         }
         (KeyCode::BackTab, _) => {
             app.tab = match app.tab {
-                Tab::Sessions => Tab::Prs,
+                Tab::Sessions => Tab::Projects,
                 Tab::Tasks => Tab::Sessions,
                 Tab::Prs => Tab::Tasks,
+                Tab::Projects => Tab::Prs,
             };
             app.preview_scroll = 0;
         }
@@ -1701,6 +1932,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         Tab::Prs => {
             view::pr_list(f, app, left);
             view::pr_card(f, app, right);
+        }
+        Tab::Projects => {
+            view::project_list(f, app, left);
+            view::project_card(f, app, right);
         }
     }
     if app.menu {

@@ -23,11 +23,15 @@ pub struct Config {
     /// TUI colors: "dark" (own gray-black theme, default) or "terminal" (your terminal's palette).
     pub theme: String,
     /// Command that opens a project, e.g. "cursor", "open -a \"PyCharm\"", "nvim".
-    /// Unset: ccrumbs asks the first time (Ctrl-E) and remembers.
+    /// Unset: ccrumbs asks the first time (^l) and remembers.
     pub editor: Option<String>,
     /// Check your open PRs' status (CI, reviews, conflicts) in the background when the
     /// picker opens, at most every 10 minutes. Needs `gh`. Default: on.
     pub refresh_prs: bool,
+    /// Keep a link to every transcript in `~/.ccrumbs/transcripts`, so sessions
+    /// Claude Code deletes after `cleanupPeriodDays` can still be read and resumed.
+    /// Default: on.
+    pub keep_transcripts: bool,
 }
 
 static TICKETS: std::sync::RwLock<std::collections::BTreeMap<String, String>> =
@@ -131,6 +135,7 @@ impl Default for Config {
             theme: "dark".into(),
             editor: None,
             refresh_prs: true,
+            keep_transcripts: true,
         }
     }
 }
@@ -251,13 +256,7 @@ impl Config {
         if let Some(p) = &self.claude_projects_dir {
             return PathBuf::from(shellexpand(p));
         }
-        if let Ok(c) = std::env::var("CLAUDE_CONFIG_DIR") {
-            return PathBuf::from(c).join("projects");
-        }
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".claude")
-            .join("projects")
+        claude_dir().join("projects")
     }
 
     pub fn is_ignored(&self, project: &str) -> bool {
@@ -271,6 +270,16 @@ fn shellexpand(p: &str) -> String {
     match (p.strip_prefix("~/"), dirs::home_dir()) {
         (Some(rest), Some(h)) => h.join(rest).to_string_lossy().into_owned(),
         _ => p.to_string(),
+    }
+}
+
+/// Claude Code's config folder: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn claude_dir() -> PathBuf {
+    match std::env::var("CLAUDE_CONFIG_DIR") {
+        Ok(c) => PathBuf::from(c),
+        Err(_) => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".claude"),
     }
 }
 

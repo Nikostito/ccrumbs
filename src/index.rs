@@ -257,6 +257,10 @@ pub fn run(db: &mut Db, cfg: &Config, full: bool) -> Result<Report> {
         0
     };
     phase("missing", &mut t);
+    if cfg.keep_transcripts && readable {
+        crate::keep::sync(&found);
+        phase("keep", &mut t);
+    }
     Ok(Report {
         scanned: found.len(),
         updated: parsed.len(),

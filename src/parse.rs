@@ -22,6 +22,9 @@ static TEST_CMD: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TASK_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Task #(\w+)").unwrap());
 static GIT_COMMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bgit\s+commit\b").unwrap());
+/// `git commit` prints `[branch abc1234] subject` (or `[main (root-commit) abc1234]`).
+static COMMIT_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\[[^\]\n]*?\b([0-9a-f]{7,40})\] ").unwrap());
 
 #[derive(Default)]
 struct State {
@@ -44,6 +47,8 @@ struct State {
     todos: Vec<(String, crate::model::Todo)>,
     /// TaskCreate calls waiting for their result, which carries the new task's id.
     task_creates: HashMap<String, String>,
+    /// `git commit` calls waiting for their output, which names the new commit.
+    commit_calls: HashSet<String>,
     days: std::collections::BTreeSet<String>,
     day_minute: String,
 }
@@ -326,6 +331,15 @@ fn handle_tool_result(b: &Value, st: &mut State) {
     let Some(id) = str_of(b, "tool_use_id") else {
         return;
     };
+    if st.commit_calls.remove(id) {
+        let out = result_text(b);
+        for c in COMMIT_LINE.captures_iter(&out) {
+            let sha = c[1].to_string();
+            if !st.s.commit_shas.contains(&sha) {
+                st.s.commit_shas.push(sha);
+            }
+        }
+    }
     if let Some(text) = st.task_creates.remove(id) {
         let out = result_text(b);
         let tid = TASK_ID
@@ -464,6 +478,9 @@ fn handle_tool_use(b: &Value, st: &mut State, side: bool) {
                 st.s.tests_ran = true;
             }
             st.s.commits += GIT_COMMIT.find_iter(&code).count() as u32;
+            if GIT_COMMIT.is_match(&code) {
+                st.commit_calls.insert(id.clone());
+            }
             push_text(&mut st.s.fulltext, text::cap_bytes(cmd, 500));
             pend = prdetect::from_bash(cmd);
         }
